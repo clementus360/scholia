@@ -1,0 +1,47 @@
+# Keeps the Free-tier hosting awake.
+#
+#   Render   spins a Free web service down after 15 min without inbound traffic.
+#   Supabase pauses a Free project after ~7 days without database activity.
+#
+# GET /healthz is inbound traffic for Render, and it writes a heartbeat row in
+# Postgres, which counts as activity for Supabase. See docs/deploying.md,
+# "Keeping the free tiers awake", for the trade-offs before you rely on this.
+#
+# Setup: Settings -> Secrets and variables -> Actions -> Variables ->
+#   HEARTBEAT_URL = https://<your-service>.onrender.com/healthz
+
+name: heartbeat
+
+on:
+  schedule:
+    # Every 10 minutes. GitHub may run scheduled jobs late under load, so this
+    # leaves some slack inside Render's 15-minute window, but it is not a hard
+    # guarantee. Supabase's week-long window is never at risk.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+# A late run should not pile up behind a slow one.
+concurrency:
+  group: heartbeat
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping /healthz
+        env:
+          HEARTBEAT_URL: ${{ vars.HEARTBEAT_URL }}
+        run: |
+          if [ -z "$HEARTBEAT_URL" ]; then
+            echo "::error::Set the HEARTBEAT_URL repository variable."
+            exit 1
+          fi
+          # A spun-down Render instance can take up to a minute to wake, so
+          # allow a long timeout and a few retries before reporting failure.
+          curl --fail-with-body --silent --show-error \
+               --max-time 90 --retry 3 --retry-delay 15 --retry-all-errors \
+               "$HEARTBEAT_URL"

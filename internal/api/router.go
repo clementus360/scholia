@@ -32,6 +32,11 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 	navigationHandler := handlers.NewNavigationHandler(stores.Bible)
 	resolveHandler := handlers.NewResolveHandler(stores.Bible)
 	authHandler := handlers.NewAuthHandler(stores.Users, authManager)
+	healthHandler := handlers.NewHealthHandler(stores.Users)
+
+	// Heartbeat for the scheduled pinger. Outside /api/v1 because it is
+	// operational, not part of the public API contract.
+	r.Get("/healthz", healthHandler.Healthz)
 
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {

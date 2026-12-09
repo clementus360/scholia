@@ -77,6 +77,58 @@ the port-detection warning above.
 
 ---
 
+## Keeping the free tiers awake
+
+| Platform | What triggers it | Window | Counts as activity |
+| --- | --- | --- | --- |
+| Render (Free web service) | Spin-down | 15 min without inbound traffic | Any inbound HTTP request or WebSocket message |
+| Supabase (Free project) | Pause | ~7 days of low database activity | Real database work: queries and writes |
+
+`GET /healthz` handles both: the request is inbound traffic for Render, and the
+handler upserts a single row in `public.heartbeat` (migration `0003`) as
+database activity for Supabase. It returns 503 if Postgres is unreachable, so a
+failed ping is visible.
+
+`.github/workflows/heartbeat.yml` calls it every 10 minutes. To set it up:
+
+1. `psql "$DATABASE_URL" -f migrations/0003_heartbeat.sql`
+2. Repo → Settings → Secrets and variables → Actions → **Variables** →
+   `HEARTBEAT_URL` = `https://<service>.onrender.com/healthz`
+3. Actions → heartbeat → **Run workflow** once to check it.
+
+Render's own health check stays on `/api/v1/books` on purpose. If it pointed at
+`/healthz`, a Supabase outage would make Render mark the service unhealthy and
+fail deploys.
+
+### Trade-offs
+
+- **Only Free plans need this.** `render.yaml` declares `plan: starter`, and paid
+  Render instances never spin down. If the live service really is on Starter,
+  the pinger does nothing for Render. It still keeps Supabase awake.
+- **Render instance hours.** Free gives 750 instance hours per *workspace* per
+  month, and a service kept awake uses about 720–744 of them. That covers **one**
+  always-on Free service. If a second Free service in the same workspace is also
+  kept awake, the hours run out mid-month and Render suspends *every* Free
+  service until the 1st.
+- **GitHub schedules are best-effort.** Scheduled runs can start late under load,
+  so a run may land after Render's 15-minute window and the next request takes
+  a cold start. For a tighter guarantee, point an external monitor (UptimeRobot,
+  cron-job.org: free, 5-minute interval) at the same URL. It can run alongside
+  this workflow or replace it.
+- **The 60-day rule.** In a public repo, GitHub disables scheduled workflows after
+  60 days without repository activity. When that happens, both services go back
+  to sleeping. Re-enable it from the Actions tab. GitHub emails the repo owner
+  when a scheduled run fails.
+- **Minutes.** Actions minutes are free for public repos. If this repo becomes
+  private, every-10-minutes is ~4,300 runs a month, and each run bills as at least
+  one minute. That is over the 2,000 free minutes. Move the Render pinger to an
+  external monitor first, and keep a daily run for Supabase.
+- **Logs.** Each ping adds one access-log line, about 144 a day.
+- **Unauthenticated write.** The endpoint only rewrites one timestamp in a
+  single-row table with RLS on. Spamming it cannot grow storage or expose data.
+
+---
+
 ## Common failures
 
 **`no open ports detected`** — the server bound a port the platform was not
