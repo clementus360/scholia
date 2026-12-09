@@ -89,7 +89,9 @@ handler upserts a single row in `public.heartbeat` (migration `0003`) as
 database activity for Supabase. It returns 503 if Postgres is unreachable, so a
 failed ping is visible.
 
-`.github/workflows/heartbeat.yml` calls it every 10 minutes. To set it up:
+`.github/workflows/heartbeat.yml` calls it every 10 minutes from 05:00 to
+22:59 UTC (07:00 to 00:59 at GMT+2). The six hours a night are left out on
+purpose; see instance hours below. To set it up:
 
 1. `psql "$DATABASE_URL" -f migrations/0003_heartbeat.sql`
 2. Repo → Settings → Secrets and variables → Actions → **Variables** →
@@ -106,10 +108,12 @@ fail deploys.
   Render instances never spin down. If the live service really is on Starter,
   the pinger does nothing for Render. It still keeps Supabase awake.
 - **Render instance hours.** Free gives 750 instance hours per *workspace* per
-  month, and a service kept awake uses about 720–744 of them. That covers **one**
-  always-on Free service. If a second Free service in the same workspace is also
-  kept awake, the hours run out mid-month and Render suspends *every* Free
-  service until the 1st.
+  month, and a service awake around the clock would use 720–744 of them. That
+  leaves almost nothing for the workspace's second Free service: every visit
+  wakes it for at least 15 minutes. When the hours run out, Render suspends
+  *every* Free service until the 1st. Skipping pings overnight keeps scholia
+  awake about 18 h a day, roughly 570 h a month, which leaves about 180 h spare.
+  To change the window, edit the hour range in the cron line.
 - **GitHub schedules are best-effort.** Scheduled runs can start late under load,
   so a run may land after Render's 15-minute window and the next request takes
   a cold start. For a tighter guarantee, point an external monitor (UptimeRobot,
