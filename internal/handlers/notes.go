@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -43,6 +44,13 @@ func (h *NotesHandler) ListNotes(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httputil.Error(w, "Invalid pagination parameters", http.StatusBadRequest)
 		return
+	}
+
+	// Pending email invitations become memberships here, so a note shared with
+	// someone before they had an account shows up the first time they look.
+	// A failure only delays that, so it does not fail the list.
+	if err := storage.ClaimInvites(r.Context(), h.stores.Users, principal.UserID); err != nil {
+		log.Printf("notes: claiming invites: %v", err)
 	}
 
 	notes, err := storage.ListNotes(r.Context(), h.stores.Users, principal.UserID, pagination.Limit, pagination.Offset)

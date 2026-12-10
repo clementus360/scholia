@@ -94,12 +94,35 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 			r.Use(authManager.RequireScopes("read"))
 			r.Get("/notes", notesHandler.ListNotes)
 			r.Get("/notes/{note_id}", notesHandler.GetNote)
+			r.Get("/notes/{note_id}/sharing", notesHandler.GetSharing)
+			r.Get("/notes/{note_id}/comments", notesHandler.ListComments)
+			r.Get("/notes/{note_id}/doc", notesHandler.GetDoc)
 		})
 		r.Group(func(r chi.Router) {
 			r.Use(authManager.RequireScopes("write"))
 			r.Post("/notes", notesHandler.CreateNote)
 			r.Put("/notes/{note_id}", notesHandler.UpdateNote)
 			r.Delete("/notes/{note_id}", notesHandler.DeleteNote)
+
+			// Sharing. Owner only, except that a member may remove
+			// themselves (DELETE .../members/me) to leave a note.
+			r.Post("/notes/{note_id}/members", notesHandler.ShareByEmail)
+			r.Patch("/notes/{note_id}/members/{user_id}", notesHandler.UpdateMember)
+			r.Delete("/notes/{note_id}/members/{user_id}", notesHandler.RemoveMember)
+			r.Delete("/notes/{note_id}/invites/{invite_id}", notesHandler.DeleteInvite)
+			r.Put("/notes/{note_id}/link", notesHandler.SetShareLink)
+			r.Delete("/notes/{note_id}/link", notesHandler.DeleteShareLink)
+			r.Post("/shared/{token}/join", notesHandler.JoinShareLink)
+
+			// Block comments.
+			r.Post("/notes/{note_id}/comments", notesHandler.CreateComment)
+			r.Patch("/notes/{note_id}/comments/{comment_id}", notesHandler.UpdateComment)
+			r.Delete("/notes/{note_id}/comments/{comment_id}", notesHandler.DeleteComment)
+
+			// Collaborative document (Yjs update log).
+			r.Post("/notes/{note_id}/doc/updates", notesHandler.AppendDocUpdate)
+			r.Post("/notes/{note_id}/doc/seed", notesHandler.SeedDoc)
+			r.Post("/notes/{note_id}/doc/compact", notesHandler.CompactDoc)
 		})
 	})
 

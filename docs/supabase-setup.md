@@ -165,3 +165,38 @@ Revocation evicts the key from the authentication cache immediately. Note this
 is per-process: if you run more than one instance, the others honour the key
 until their cache entries expire (60s). That window is the worst-case revocation
 delay across a fleet.
+
+---
+
+## Sharing, comments and live editing
+
+`migrations/0004_note_collaboration.sql` adds note sharing (members, email
+invites, share links), block comments, and the storage for live editing.
+Apply it like the others:
+
+```sh
+psql "$DATABASE_URL" -f migrations/0004_note_collaboration.sql
+```
+
+How the pieces fit:
+
+- **Roles.** viewer < commenter < editor < owner. The owner is
+  `notes.owner_user_id`; everyone else is a row in `note_members`. The API
+  checks roles in Go (`storage.NoteRole`); `public.note_role()` is the same
+  logic in SQL, for the Realtime policies.
+- **Email invites** to an address without a confirmed account sit in
+  `note_invites` and become memberships the first time that person lists their
+  notes. The API sends no email.
+- **Live editing** uses Yjs. Edits travel between open tabs over Supabase
+  Realtime broadcast on the private channel `note:<id>`, straight from the
+  browser; the Go API is not involved. Each client also saves its own edits to
+  `note_doc_updates` through the API, which is what makes them durable.
+  `notes.content` is still written (as HTML) so verse links and excerpts keep
+  working.
+- **Realtime authorization** comes from the policies on `realtime.messages` in
+  the migration: anyone with access may listen; only owners and editors may
+  send. In the dashboard, under Realtime settings, turn off **Allow public
+  access** so channels can only be joined as private ones.
+
+The frontend needs no new configuration: it already has the Supabase URL and
+publishable key.

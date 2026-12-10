@@ -10,9 +10,12 @@ import (
 // Note is a user-authored study note. It lives in Postgres, not in the Bible
 // SQLite file.
 //
-// OwnerUserID is a Supabase Auth user UUID. It is never serialized: clients
-// only ever see their own notes, so echoing the owner back adds nothing and
-// leaks an internal identifier.
+// OwnerUserID is a Supabase Auth user UUID. It is never serialized: a shared
+// note shows its owner's display name instead, which is all a client needs.
+//
+// Role is the caller's role on the note (see roles.go) and OwnerName is filled
+// only for notes shared with the caller. Both are empty on the verse-context
+// paths, which only ever return the caller's own notes.
 type Note struct {
 	ID            int64     `json:"id"`
 	OwnerUserID   string    `json:"-"`
@@ -20,6 +23,8 @@ type Note struct {
 	MainReference string    `json:"main_reference"`
 	Content       string    `json:"content"`
 	VerseIDs      []string  `json:"verse_ids,omitempty"`
+	Role          string    `json:"role,omitempty"`
+	OwnerName     string    `json:"owner_name,omitempty"`
 	CreatedAt     time.Time `json:"created_at,omitzero"`
 	UpdatedAt     time.Time `json:"updated_at,omitzero"`
 }
@@ -35,7 +40,6 @@ type noteExecutor interface {
 // plain Go string. Likewise every uuid parameter below is written as $n::uuid —
 // without the cast Postgres rejects the comparison with
 // "operator does not exist: uuid = text".
-const noteColumns = `id, owner_user_id::text, title, main_reference, content, created_at, updated_at`
 
 func scanNote(scanner interface{ Scan(...any) error }) (Note, error) {
 	var note Note
@@ -158,37 +162,74 @@ func pqTextArray(values []string) string {
 	return b.String()
 }
 
-func ListNotes(ctx context.Context, db *sql.DB, ownerID string, limit, offset int) ([]Note, error) {
-	if strings.TrimSpace(ownerID) == "" {
+// accessibleNoteColumns selects a note together with the caller's role on it
+// and, for shared notes, the owner's display name. It expects the caller's
+// user id as $1 and the aliases n (notes), m (the caller's note_members row,
+// left joined) and p (the owner's profile, left joined).
+const accessibleNoteColumns = `n.id, n.owner_user_id::text, n.title, n.main_reference, n.content,
+	n.created_at, n.updated_at,
+	CASE WHEN n.owner_user_id = $1::uuid THEN 'owner' ELSE m.role END,
+	CASE WHEN n.owner_user_id = $1::uuid THEN '' ELSE coalesce(p.display_name, '') END`
+
+const accessibleNoteJoins = `FROM notes n
+	LEFT JOIN note_members m ON m.note_id = n.id AND m.user_id = $1::uuid
+	LEFT JOIN profiles p ON p.id = n.owner_user_id`
+
+func scanAccessibleNote(scanner interface{ Scan(...any) error }) (Note, error) {
+	var note Note
+	if err := scanner.Scan(
+		&note.ID, &note.OwnerUserID, &note.Title, &note.MainReference,
+		&note.Content, &note.CreatedAt, &note.UpdatedAt, &note.Role, &note.OwnerName,
+	); err != nil {
+		return Note{}, err
+	}
+	return note, nil
+}
+
+// ListNotes returns the notes the caller owns and the notes shared with them,
+// most recently updated first. Role tells the two apart.
+func ListNotes(ctx context.Context, db *sql.DB, userID string, limit, offset int) ([]Note, error) {
+	if strings.TrimSpace(userID) == "" {
 		return []Note{}, nil
 	}
 
 	rows, err := db.QueryContext(ctx, `
-		SELECT `+noteColumns+`
-		FROM notes
-		WHERE owner_user_id = $1::uuid
-		ORDER BY updated_at DESC, id DESC
-		LIMIT $2 OFFSET $3`, ownerID, limit, offset)
+		SELECT `+accessibleNoteColumns+`
+		`+accessibleNoteJoins+`
+		WHERE n.owner_user_id = $1::uuid OR m.user_id IS NOT NULL
+		ORDER BY n.updated_at DESC, n.id DESC
+		LIMIT $2 OFFSET $3`, userID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
-	return collectNotes(rows)
+	defer rows.Close()
+
+	notes := make([]Note, 0)
+	for rows.Next() {
+		note, err := scanAccessibleNote(rows)
+		if err != nil {
+			return nil, err
+		}
+		notes = append(notes, note)
+	}
+	return notes, rows.Err()
 }
 
-// GetNoteByID returns a single note, or (nil, nil) when it does not exist or
-// belongs to someone else. Both cases are deliberately indistinguishable to the
-// caller so the API cannot be used to probe for other users' note IDs.
-func GetNoteByID(ctx context.Context, db *sql.DB, ownerID string, noteID int64) (*Note, error) {
-	if strings.TrimSpace(ownerID) == "" {
+// GetNoteByID returns a single note the caller can access, with their role on
+// it, or (nil, nil) when it does not exist or they have no access. Both cases
+// are deliberately indistinguishable to the caller so the API cannot be used to
+// probe for other users' note IDs.
+func GetNoteByID(ctx context.Context, db *sql.DB, userID string, noteID int64) (*Note, error) {
+	if strings.TrimSpace(userID) == "" {
 		return nil, nil
 	}
 
 	row := db.QueryRowContext(ctx, `
-		SELECT `+noteColumns+`
-		FROM notes
-		WHERE id = $1 AND owner_user_id = $2::uuid`, noteID, ownerID)
+		SELECT `+accessibleNoteColumns+`
+		`+accessibleNoteJoins+`
+		WHERE n.id = $2 AND (n.owner_user_id = $1::uuid OR m.user_id IS NOT NULL)`, userID, noteID)
 
-	note, err := scanNote(row)
+	note, err := scanAccessibleNote(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -231,10 +272,11 @@ func CreateNote(ctx context.Context, db *sql.DB, note *Note) (int64, error) {
 	return noteID, nil
 }
 
-// UpdateNote returns sql.ErrNoRows when the note does not exist or is not owned
-// by ownerID, which handlers translate into a 404.
-func UpdateNote(ctx context.Context, db *sql.DB, ownerID string, note *Note) error {
-	if strings.TrimSpace(ownerID) == "" {
+// UpdateNote returns sql.ErrNoRows when the note does not exist, or when
+// userID is neither its owner nor one of its editors. Handlers translate that
+// into a 404.
+func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note) error {
+	if strings.TrimSpace(userID) == "" {
 		return sql.ErrNoRows
 	}
 
@@ -248,8 +290,14 @@ func UpdateNote(ctx context.Context, db *sql.DB, ownerID string, note *Note) err
 	result, err := tx.ExecContext(ctx, `
 		UPDATE notes
 		SET title = $1, main_reference = $2, content = $3
-		WHERE id = $4 AND owner_user_id = $5::uuid`,
-		note.Title, note.MainReference, note.Content, note.ID, ownerID)
+		WHERE id = $4 AND (
+			owner_user_id = $5::uuid
+			OR EXISTS (
+				SELECT 1 FROM note_members m
+				WHERE m.note_id = notes.id AND m.user_id = $5::uuid AND m.role = 'editor'
+			)
+		)`,
+		note.Title, note.MainReference, note.Content, note.ID, userID)
 	if err != nil {
 		return err
 	}
