@@ -706,6 +706,7 @@ func buildInto(dbPath, dataDir string) error {
 	}
 
 	seedBible(db, at("BSB.json"))
+	seedTranslations(db, at("translations"))
 	seedLexiconFolder(db, at("lexicons")+string(os.PathSeparator))
 
 	morphFiles := []string{

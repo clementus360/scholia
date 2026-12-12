@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/clementus360/scholia/internal/auth"
 	httputil "github.com/clementus360/scholia/internal/http"
@@ -30,8 +31,38 @@ type VerseRangeResponse struct {
 	Verses    []storage.Verse `json:"verses"`
 }
 
-// GetVerse handles GET /api/v1/verse/{osis_id}
+// translationParam reads ?translation= and checks it is a registered one. It
+// writes the error response itself and reports whether the caller should
+// continue. Omitted means BSB.
+func (h *VerseHandler) translationParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	translation := storage.NormalizeTranslationID(r.URL.Query().Get("translation"))
+	if translation == storage.DefaultTranslation {
+		return translation, true
+	}
+
+	exists, err := storage.TranslationExists(h.bible, translation)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return "", false
+	}
+	if !exists {
+		httputil.Error(w, "Unknown translation", http.StatusBadRequest)
+		return "", false
+	}
+	return translation, true
+}
+
+// GetVerse handles GET /api/v1/verse/{osis_id}?translation=
+//
+// References always resolve against BSB, whose ids everything is keyed on;
+// another translation only replaces the text. A verse that translation lacks is
+// left out of a range, and a single one is a 404.
 func (h *VerseHandler) GetVerse(w http.ResponseWriter, r *http.Request) {
+	translation, ok := h.translationParam(w, r)
+	if !ok {
+		return
+	}
+
 	reference := chi.URLParam(r, "osis_id")
 	result, err := storage.GetVerseRangeByReference(h.bible, reference)
 	if err != nil {
@@ -44,8 +75,20 @@ func (h *VerseHandler) GetVerse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(result.Verses) == 1 && result.Start == result.End {
-		httputil.Success(w, result.Verses[0], http.StatusOK)
+	single := len(result.Verses) == 1 && result.Start == result.End
+
+	verses, err := storage.ApplyTranslation(h.bible, translation, result.Verses)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+
+	if single {
+		if len(verses) == 0 {
+			httputil.Error(w, "Verse not found in this translation", http.StatusNotFound)
+			return
+		}
+		httputil.Success(w, verses[0], http.StatusOK)
 		return
 	}
 
@@ -53,8 +96,53 @@ func (h *VerseHandler) GetVerse(w http.ResponseWriter, r *http.Request) {
 		Reference: result.Reference,
 		Start:     result.Start,
 		End:       result.End,
-		Verses:    result.Verses,
-	}, http.StatusOK, map[string]any{"count": len(result.Verses)})
+		Verses:    verses,
+	}, http.StatusOK, map[string]any{"count": len(verses)})
+}
+
+// GetChapter handles GET /api/v1/chapter/{book}/{chapter}?translation=
+//
+// /verse/{osis_id} cannot express a whole chapter without already knowing its
+// last verse, so reading views use this instead.
+func (h *VerseHandler) GetChapter(w http.ResponseWriter, r *http.Request) {
+	translation, ok := h.translationParam(w, r)
+	if !ok {
+		return
+	}
+
+	chapterNum, err := strconv.Atoi(chi.URLParam(r, "chapter"))
+	if err != nil || chapterNum <= 0 {
+		httputil.Error(w, "Invalid chapter", http.StatusBadRequest)
+		return
+	}
+
+	chapter, err := storage.GetChapter(h.bible, chi.URLParam(r, "book"), chapterNum)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	if chapter == nil {
+		httputil.Error(w, "Chapter not found", http.StatusNotFound)
+		return
+	}
+
+	chapter.Verses, err = storage.ApplyTranslation(h.bible, translation, chapter.Verses)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+
+	httputil.Success(w, chapter, http.StatusOK, map[string]any{"chapter_count": chapter.ChapterCount})
+}
+
+// GetTranslations handles GET /api/v1/translations
+func (h *VerseHandler) GetTranslations(w http.ResponseWriter, r *http.Request) {
+	translations, err := storage.ListTranslations(h.bible)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	httputil.Success(w, translations, http.StatusOK)
 }
 
 type VerseContextResponse struct {

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/clementus360/scholia/internal/auth"
 	httputil "github.com/clementus360/scholia/internal/http"
@@ -26,11 +29,79 @@ func NewNotesHandler(stores *storage.Stores) *NotesHandler {
 	return &NotesHandler{stores: stores}
 }
 
+// noteInput is the body of POST /notes and PUT /notes/{id}. Folder and Tags
+// are pointers so PUT can tell "leave unchanged" (absent or null) from "clear"
+// ("" or []).
 type noteInput struct {
-	Title         string   `json:"title"`
-	MainReference string   `json:"main_reference"`
-	Content       string   `json:"content"`
-	VerseIDs      []string `json:"verse_ids"`
+	Title         string    `json:"title"`
+	MainReference string    `json:"main_reference"`
+	Content       string    `json:"content"`
+	VerseIDs      []string  `json:"verse_ids"`
+	Folder        *string   `json:"folder"`
+	Tags          *[]string `json:"tags"`
+}
+
+const (
+	maxFolderLength = 80
+	maxTags         = 20
+	maxTagLength    = 40
+)
+
+// normalizeFolder trims a folder name. "" means no folder. Lengths are in
+// characters, not bytes, so a non-Latin name gets the same allowance.
+func normalizeFolder(folder string) (string, error) {
+	folder = strings.TrimSpace(folder)
+	if utf8.RuneCountInString(folder) > maxFolderLength {
+		return "", fmt.Errorf("Folder must be at most %d characters", maxFolderLength)
+	}
+	return folder, nil
+}
+
+// normalizeTags trims and lower-cases tags, drops empty ones and duplicates,
+// and keeps the first-seen order. It never returns nil, so the result always
+// means "set the tags to exactly this".
+func normalizeTags(tags []string) ([]string, error) {
+	result := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if tag == "" || slices.Contains(result, tag) {
+			continue
+		}
+		if utf8.RuneCountInString(tag) > maxTagLength {
+			return nil, fmt.Errorf("Tags must be at most %d characters", maxTagLength)
+		}
+		result = append(result, tag)
+	}
+	if len(result) > maxTags {
+		return nil, fmt.Errorf("A note can have at most %d tags", maxTags)
+	}
+	return result, nil
+}
+
+// organization validates the folder and tags in input. A nil result means the
+// field was not sent. It writes the error response itself and reports whether
+// the caller should continue.
+func (input noteInput) organization(w http.ResponseWriter) (*string, []string, bool) {
+	var folder *string
+	if input.Folder != nil {
+		normalized, err := normalizeFolder(*input.Folder)
+		if err != nil {
+			httputil.Error(w, err.Error(), http.StatusBadRequest)
+			return nil, nil, false
+		}
+		folder = &normalized
+	}
+
+	var tags []string
+	if input.Tags != nil {
+		normalized, err := normalizeTags(*input.Tags)
+		if err != nil {
+			httputil.Error(w, err.Error(), http.StatusBadRequest)
+			return nil, nil, false
+		}
+		tags = normalized
+	}
+	return folder, tags, true
 }
 
 func (h *NotesHandler) ListNotes(w http.ResponseWriter, r *http.Request) {
@@ -99,18 +170,29 @@ func (h *NotesHandler) CreateNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	folder, tags, ok := input.organization(w)
+	if !ok {
+		return
+	}
+
 	verseIDs, ok := h.resolveVerseIDs(w, input.VerseIDs)
 	if !ok {
 		return
 	}
 
-	noteID, err := storage.CreateNote(r.Context(), h.stores.Users, &storage.Note{
+	note := &storage.Note{
 		OwnerUserID:   principal.UserID,
 		Title:         input.Title,
 		MainReference: input.MainReference,
 		Content:       input.Content,
+		Tags:          tags,
 		VerseIDs:      verseIDs,
-	})
+	}
+	if folder != nil {
+		note.Folder = *folder
+	}
+
+	noteID, err := storage.CreateNote(r.Context(), h.stores.Users, note)
 	if err != nil {
 		httputil.Error(w, "Database error", http.StatusInternalServerError)
 		return
@@ -143,11 +225,18 @@ func (h *NotesHandler) UpdateNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	folder, tags, ok := input.organization(w)
+	if !ok {
+		return
+	}
+
 	verseIDs, ok := h.resolveVerseIDs(w, input.VerseIDs)
 	if !ok {
 		return
 	}
 
+	// Folder and tags follow the same rule as the rest of the note: the owner
+	// and editors may change them.
 	err = storage.UpdateNote(r.Context(), h.stores.Users, principal.UserID, &storage.Note{
 		ID:            noteID,
 		OwnerUserID:   principal.UserID,
@@ -155,7 +244,7 @@ func (h *NotesHandler) UpdateNote(w http.ResponseWriter, r *http.Request) {
 		MainReference: input.MainReference,
 		Content:       input.Content,
 		VerseIDs:      verseIDs,
-	})
+	}, folder, tags)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			httputil.Error(w, "Note not found", http.StatusNotFound)

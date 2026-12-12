@@ -174,6 +174,46 @@ Range requests:
 - `/verse/{osis_id}/cross-references` returns range fields plus `cross_references`, and includes `verse_id` for backward compatibility.
 - `/analysis/{osis_id}` returns range fields plus `analysis_by_verse`, and also includes legacy keys `verse` and flattened `analysis`.
 
+### Translations and chapter reading
+
+- `GET /translations` — the translations the corpus offers, in display order
+- `GET /verse/{osis_id}?translation=KJV` — same shapes as without the parameter
+- `GET /chapter/{book}/{chapter}?translation=KJV` — one whole chapter
+
+Verse ids, analysis, cross references and search are always BSB's; another
+translation only swaps the text. With `?translation=`:
+
+- omitted or `BSB` behaves exactly as before;
+- an unknown id is a `400` (`"Unknown translation"`); ids are case-insensitive;
+- each verse's `translation` field is the translation id;
+- verses that translation lacks are left out of ranges and chapters (for
+  example the WEB has no Romans 16:25-27, which it prints as 14:24-26), and a
+  single missing verse is a `404` (`"Verse not found in this translation"`).
+
+`/verse/{osis_id}` cannot express a whole chapter without knowing its last
+verse (`JHN.3` is a 404), so reading views use `/chapter`. `{book}` accepts any
+spelling verse references do: `JHN`, `john`, `1JN`, `Song of Songs`.
+
+```json
+// GET /api/v1/chapter/JHN/3?translation=KJV
+{
+  "success": true,
+  "data": {
+    "reference": "John 3",
+    "book": "JHN",
+    "chapter": 3,
+    "verses": [
+      { "id": "JHN.3.1", "translation": "KJV", "book": "John", "chapter": 3, "verse": 1,
+        "text": "There was a man of the Pharisees, named Nicodemus, a ruler of the Jews:" }
+    ]
+  },
+  "meta": { "chapter_count": 21 }
+}
+```
+
+`404 "Chapter not found"` for an unknown book or a chapter past the end;
+`400 "Invalid chapter"` for a non-numeric or non-positive chapter.
+
 ### Discovery
 
 - `GET /search?q=...&type=all|verse|entity&limit=...&offset=...`
@@ -211,13 +251,45 @@ This route now returns the lexicon entry plus an `occurrences` array from verse 
 
 ### Notes
 
-- Notes are user-owned. Authenticated users only see their own notes.
-- `GET /notes?limit=...&offset=...` (auth required)
+- Notes are user-owned. Authenticated users see their own notes and notes shared with them (`role` tells them apart).
+- `GET /notes?limit=...&offset=...` (auth required). Every note includes `verse_ids`.
 - `GET /notes/{note_id}` (auth required)
 - `POST /notes` (auth required)
-- `PUT /notes/{note_id}` (auth required)
-- `DELETE /notes/{note_id}` (auth required)
+- `PUT /notes/{note_id}` (auth required; owner or editor)
+- `DELETE /notes/{note_id}` (auth required; owner)
+- `GET /notes/{note_id}/sharing` (owner) — members, invites, share link, and public `publication`
+- `PUT /notes/{note_id}/publication` (owner) — publish read-only; returns the existing link if already published
+- `DELETE /notes/{note_id}/publication` (owner) — unpublish; the token stops working at once
+- `GET /public/notes/{token}` — **no auth**; a published note, read-only
 - Notes shown inside `/verse/{osis_id}/context` are also filtered to the authenticated user.
+
+Every note carries `folder` (`""` when none), `tags` (always an array) and
+`published`. Publishing endpoints answer `404` when the caller cannot see the
+note and `403` when they can but are not its owner.
+
+```json
+// PUT /api/v1/notes/42/publication  (no body)
+{ "success": true, "data": { "token": "q7Hk…32 chars…", "published_at": "2026-12-12T09:30:00Z" } }
+
+// DELETE /api/v1/notes/42/publication
+{ "success": true, "data": { "published": false } }
+
+// GET /api/v1/public/notes/{token}   (Cache-Control: public, max-age=60)
+{
+  "success": true,
+  "data": {
+    "title": "Sermon notes",
+    "content": "<p>In the beginning…</p>",
+    "owner_name": "Clement",
+    "verse_ids": ["GEN.1.1", "JHN.1.1"],
+    "published_at": "2026-12-12T09:30:00Z",
+    "updated_at": "2026-12-12T09:41:12Z"
+  }
+}
+```
+
+An unknown or unpublished token is `404 "Note not found"`. The public shape
+never includes the note id, the owner's id or email, or who it is shared with.
 
 ## 8. Response Structures
 
@@ -312,9 +384,47 @@ type Note = {
   title: string;
   main_reference: string;
   content: string;
+  folder: string; // "" = no folder
+  tags: string[]; // lower-case, never null
+  published: boolean; // has a public read-only link
   verse_ids?: string[];
+  role?: "owner" | "editor" | "commenter" | "viewer";
+  owner_name?: string; // only on notes shared with you
   created_at?: string;
   updated_at?: string;
+};
+
+type Translation = {
+  id: string; // "BSB", "KJV", "WEB", "ASV", "LSG"
+  name: string;
+  language: string; // BCP 47, e.g. "en", "fr"
+  license: string;
+};
+
+type Chapter = {
+  reference: string; // "John 3"
+  book: string; // "JHN"
+  chapter: number;
+  verses: Verse[];
+}; // meta: { chapter_count: number }
+
+type NotePublication = { token: string; published_at: string };
+
+type PublicNote = {
+  title: string;
+  content: string;
+  owner_name: string;
+  verse_ids: string[];
+  published_at: string;
+  updated_at: string;
+};
+
+// GET /notes/{note_id}/sharing
+type SharingState = {
+  members: { user_id: string; display_name: string; email: string; role: string; created_at: string }[];
+  invites: { id: number; email: string; role: string; created_at: string }[];
+  link: { token: string; role: string; created_at: string } | null;
+  publication: NotePublication | null;
 };
 
 type Person = {
@@ -698,9 +808,18 @@ type AuthMeData =
   "title": "Sermon notes",
   "main_reference": "GEN.1.1",
   "content": "In the beginning...",
-  "verse_ids": ["GEN.1.1", "JHN.1.1"]
+  "verse_ids": ["GEN.1.1", "JHN.1.1"],
+  "folder": "Sermons",
+  "tags": ["creation", "logos"]
 }
 ```
+
+`folder` and `tags` are optional (default `""` and `[]`). The server normalizes
+them, and answers `400` when they are out of bounds:
+
+- `folder` is trimmed; at most 80 characters.
+- `tags` are trimmed and lower-cased; empty ones and duplicates are dropped;
+  at most 20 tags of at most 40 characters each.
 
 `verse_ids` supports both single references and ranges. Examples:
 
@@ -712,7 +831,9 @@ Ranges are expanded server-side into individual verse IDs before persistence.
 
 ### Update note request
 
-Same shape as create.
+Same shape as create. `folder` and `tags` may be omitted (or `null`) to leave
+them unchanged; send `""` / `[]` to clear them. The other fields are replaced
+as before. Editors may change folder and tags, like the rest of the note.
 
 ## 10. Frontend Integration Pattern
 
@@ -799,7 +920,8 @@ That is the whole server configuration. No Supabase API key is required: the API
 only verifies tokens, using public keys. The publishable key belongs in your
 frontend; the secret key is not used at all.
 
-Full setup — project creation, applying `migrations/0001_init.sql`, enabling
+Full setup — project creation, applying the migrations in order
+(`migrations/0001_init.sql` … `0005_organize_and_publish.sql`), enabling
 asymmetric JWT signing keys, and creating the first admin — is in
 [`docs/supabase-setup.md`](docs/supabase-setup.md).
 
@@ -807,6 +929,49 @@ The project **must** use asymmetric JWT signing keys. Access tokens are verified
 locally against the project's public keys, which is what keeps authentication
 free of a network round trip per request; a project still on the legacy shared
 HS256 secret publishes no usable public key and every token will fail to verify.
+
+### Migration 0005: folders, tags and publishing
+
+`migrations/0005_organize_and_publish.sql` adds `notes.folder`, `notes.tags`
+and the `note_publications` table. It is idempotent; apply it after 0004:
+
+```bash
+psql "$DATABASE_URL" -f migrations/0005_organize_and_publish.sql
+```
+
+The API reads `folder`, `tags` and `note_publications` on every note query, so
+deploy this migration **before** the API version that uses it.
+
+### Corpus schema 5: translations
+
+The corpus gained `translations` and `verse_texts` tables, built from
+`data/translations/*.json`, and `corpus_meta.schema_version` is now 5. An API
+started against an older `data/bible.db` rebuilds it (or refuses to start with
+`SCHOLIA_AUTO_SEED=false`); rebuild by hand with `go run ./cmd/seed`.
+
+### Data sources
+
+Bible translations under `data/` (all public domain):
+
+| Id | Translation | File | Source | License |
+| --- | --- | --- | --- | --- |
+| BSB | Berean Standard Bible | `data/BSB.json` | Pre-existing; same JSON shape as [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases) | Public domain |
+| KJV | King James Version (1769) | `data/translations/KJV.json` | [scrollmapper/bible_databases `formats/json/KJV.json`](https://raw.githubusercontent.com/scrollmapper/bible_databases/master/formats/json/KJV.json) | Public domain text¹ |
+| WEB | World English Bible | `data/translations/WEB.json` | [eBible.org `engwebp_vpl.zip`](https://ebible.org/Scriptures/engwebp_vpl.zip), converted to the scrollmapper JSON shape | Public domain² |
+| ASV | American Standard Version (1901) | `data/translations/ASV.json` | [scrollmapper/bible_databases `formats/json/ASV.json`](https://raw.githubusercontent.com/scrollmapper/bible_databases/master/formats/json/ASV.json) | Public domain |
+| LSG | Louis Segond (1910) | `data/translations/LSG.json` | [eBible.org `fraLSG_vpl.zip`](https://ebible.org/Scriptures/fraLSG_vpl.zip), converted to the scrollmapper JSON shape | Public domain |
+
+¹ The 1769 KJV text is public domain except in the UK, where the Crown's
+letters patent apply. scrollmapper labels its file GPL because of the CrossWire
+module's Strong's/morphology markup, which is not present in the JSON text.
+² "World English Bible" is a trademark of eBible.org; the text is unmodified.
+
+The seeder maps every translation onto BSB verse ids and keeps only ids BSB
+has. The Segond numbers verses differently in places (Psalm titles as verse 1,
+Hebrew chapter breaks such as Exodus 7:26-29 = 8:1-4). `internal/corpus/translations.go`
+realigns it from verse counts alone, and drops the ten chapters where a verse is
+split or merged mid-chapter rather than guess (1 Samuel 20, 1 Kings 22, Job 34,
+Isaiah 64, Mark 9-10, Acts 19, 2 Corinthians 13, 3 John, Revelation 12).
 
 ## 12. Quick Test Commands
 

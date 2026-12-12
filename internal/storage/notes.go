@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,13 +18,24 @@ import (
 // Role is the caller's role on the note (see roles.go) and OwnerName is filled
 // only for notes shared with the caller. Both are empty on the verse-context
 // paths, which only ever return the caller's own notes.
+//
+// Folder and Tags are the note's organization, shared by everyone with access
+// (not per-user). Tags is never nil, so it always serializes as an array.
+// Published reports whether the note has a public read-only link.
+//
+// VerseIDs is omitzero, not omitempty: the list and single-note paths always
+// load it and send [] for a note without verses, while the verse-context paths
+// do not load it at all and leave it out.
 type Note struct {
 	ID            int64     `json:"id"`
 	OwnerUserID   string    `json:"-"`
 	Title         string    `json:"title"`
 	MainReference string    `json:"main_reference"`
 	Content       string    `json:"content"`
-	VerseIDs      []string  `json:"verse_ids,omitempty"`
+	Folder        string    `json:"folder"`
+	Tags          []string  `json:"tags"`
+	Published     bool      `json:"published"`
+	VerseIDs      []string  `json:"verse_ids,omitzero"`
 	Role          string    `json:"role,omitempty"`
 	OwnerName     string    `json:"owner_name,omitempty"`
 	CreatedAt     time.Time `json:"created_at,omitzero"`
@@ -40,16 +53,42 @@ type noteExecutor interface {
 // plain Go string. Likewise every uuid parameter below is written as $n::uuid —
 // without the cast Postgres rejects the comparison with
 // "operator does not exist: uuid = text".
+//
+// tags is a text[] and is selected as JSON text for the same reason: database/sql
+// has no array type. JSON rather than array_to_string, because a tag may
+// contain any separator we might pick.
+
+// noteOrganizationColumns selects folder, tags and the published flag for the
+// note aliased n. Every note select includes it, so the JSON shape is the same
+// on every path.
+const noteOrganizationColumns = `n.folder, array_to_json(n.tags)::text,
+	EXISTS (SELECT 1 FROM note_publications np WHERE np.note_id = n.id)`
 
 func scanNote(scanner interface{ Scan(...any) error }) (Note, error) {
 	var note Note
+	var tags string
 	if err := scanner.Scan(
 		&note.ID, &note.OwnerUserID, &note.Title, &note.MainReference,
 		&note.Content, &note.CreatedAt, &note.UpdatedAt,
+		&note.Folder, &tags, &note.Published,
 	); err != nil {
 		return Note{}, err
 	}
+	note.Tags = decodeTags(tags)
 	return note, nil
+}
+
+// decodeTags parses the JSON array noteOrganizationColumns selects. It never
+// returns nil.
+func decodeTags(raw string) []string {
+	tags := make([]string, 0)
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &tags)
+	}
+	if tags == nil {
+		tags = make([]string, 0)
+	}
+	return tags
 }
 
 func collectNotes(rows *sql.Rows) ([]Note, error) {
@@ -77,7 +116,8 @@ func GetNotesByVerseID(ctx context.Context, db *sql.DB, ownerID, verseID string,
 	}
 
 	rows, err := db.QueryContext(ctx, `
-		SELECT n.id, n.owner_user_id::text, n.title, n.main_reference, n.content, n.created_at, n.updated_at
+		SELECT n.id, n.owner_user_id::text, n.title, n.main_reference, n.content, n.created_at, n.updated_at,
+		       `+noteOrganizationColumns+`
 		FROM notes n
 		INNER JOIN note_verses nv ON nv.note_id = n.id
 		WHERE nv.verse_id = $1 AND n.owner_user_id = $2::uuid
@@ -108,7 +148,7 @@ func GetNotesForVerseIDs(ctx context.Context, db *sql.DB, ownerID string, verseI
 
 	rows, err := db.QueryContext(ctx, `
 		SELECT nv.verse_id, n.id, n.owner_user_id::text, n.title, n.main_reference,
-		       n.content, n.created_at, n.updated_at
+		       n.content, n.created_at, n.updated_at, `+noteOrganizationColumns+`
 		FROM notes n
 		INNER JOIN note_verses nv ON nv.note_id = n.id
 		WHERE n.owner_user_id = $1::uuid AND nv.verse_id = ANY($2)
@@ -122,13 +162,16 @@ func GetNotesForVerseIDs(ctx context.Context, db *sql.DB, ownerID string, verseI
 		var (
 			verseID string
 			note    Note
+			tags    string
 		)
 		if err := rows.Scan(
 			&verseID, &note.ID, &note.OwnerUserID, &note.Title, &note.MainReference,
 			&note.Content, &note.CreatedAt, &note.UpdatedAt,
+			&note.Folder, &tags, &note.Published,
 		); err != nil {
 			return nil, err
 		}
+		note.Tags = decodeTags(tags)
 		result[verseID] = append(result[verseID], note)
 	}
 	return result, rows.Err()
@@ -162,12 +205,27 @@ func pqTextArray(values []string) string {
 	return b.String()
 }
 
+// pqInt64Array renders ids as a Postgres bigint[] literal, for the same reason
+// as pqTextArray.
+func pqInt64Array(ids []int64) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
 // accessibleNoteColumns selects a note together with the caller's role on it
 // and, for shared notes, the owner's display name. It expects the caller's
 // user id as $1 and the aliases n (notes), m (the caller's note_members row,
 // left joined) and p (the owner's profile, left joined).
 const accessibleNoteColumns = `n.id, n.owner_user_id::text, n.title, n.main_reference, n.content,
-	n.created_at, n.updated_at,
+	n.created_at, n.updated_at, ` + noteOrganizationColumns + `,
 	CASE WHEN n.owner_user_id = $1::uuid THEN 'owner' ELSE m.role END,
 	CASE WHEN n.owner_user_id = $1::uuid THEN '' ELSE coalesce(p.display_name, '') END`
 
@@ -177,17 +235,21 @@ const accessibleNoteJoins = `FROM notes n
 
 func scanAccessibleNote(scanner interface{ Scan(...any) error }) (Note, error) {
 	var note Note
+	var tags string
 	if err := scanner.Scan(
 		&note.ID, &note.OwnerUserID, &note.Title, &note.MainReference,
-		&note.Content, &note.CreatedAt, &note.UpdatedAt, &note.Role, &note.OwnerName,
+		&note.Content, &note.CreatedAt, &note.UpdatedAt,
+		&note.Folder, &tags, &note.Published, &note.Role, &note.OwnerName,
 	); err != nil {
 		return Note{}, err
 	}
+	note.Tags = decodeTags(tags)
 	return note, nil
 }
 
 // ListNotes returns the notes the caller owns and the notes shared with them,
-// most recently updated first. Role tells the two apart.
+// most recently updated first. Role tells the two apart. Each note carries its
+// verse ids, fetched for the whole page in one more query.
 func ListNotes(ctx context.Context, db *sql.DB, userID string, limit, offset int) ([]Note, error) {
 	if strings.TrimSpace(userID) == "" {
 		return []Note{}, nil
@@ -212,7 +274,26 @@ func ListNotes(ctx context.Context, db *sql.DB, userID string, limit, offset int
 		}
 		notes = append(notes, note)
 	}
-	return notes, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	noteIDs := make([]int64, len(notes))
+	for i, note := range notes {
+		noteIDs[i] = note.ID
+	}
+	verseIDs, err := getVerseIDsForNotes(ctx, db, noteIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range notes {
+		notes[i].VerseIDs = verseIDs[notes[i].ID]
+		if notes[i].VerseIDs == nil {
+			notes[i].VerseIDs = make([]string, 0)
+		}
+	}
+	return notes, nil
 }
 
 // GetNoteByID returns a single note the caller can access, with their role on
@@ -255,10 +336,11 @@ func CreateNote(ctx context.Context, db *sql.DB, note *Note) (int64, error) {
 	// Postgres has no LastInsertId; the generated key comes back via RETURNING.
 	var noteID int64
 	if err := tx.QueryRowContext(ctx, `
-		INSERT INTO notes (owner_user_id, title, main_reference, content)
-		VALUES ($1::uuid, $2, $3, $4)
+		INSERT INTO notes (owner_user_id, title, main_reference, content, folder, tags)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6::text[])
 		RETURNING id`,
 		note.OwnerUserID, note.Title, note.MainReference, note.Content,
+		note.Folder, pqTextArray(note.Tags),
 	).Scan(&noteID); err != nil {
 		return 0, err
 	}
@@ -275,7 +357,10 @@ func CreateNote(ctx context.Context, db *sql.DB, note *Note) (int64, error) {
 // UpdateNote returns sql.ErrNoRows when the note does not exist, or when
 // userID is neither its owner nor one of its editors. Handlers translate that
 // into a 404.
-func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note) error {
+//
+// note.Folder and note.Tags are ignored. folder and tags carry them instead,
+// and nil leaves the stored value unchanged (an empty, non-nil tags clears it).
+func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note, folder *string, tags []string) error {
 	if strings.TrimSpace(userID) == "" {
 		return sql.ErrNoRows
 	}
@@ -286,10 +371,20 @@ func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note) erro
 	}
 	defer tx.Rollback()
 
+	var folderArg, tagsArg any
+	if folder != nil {
+		folderArg = *folder
+	}
+	if tags != nil {
+		tagsArg = pqTextArray(tags)
+	}
+
 	// updated_at is maintained by the notes_touch_updated_at trigger.
 	result, err := tx.ExecContext(ctx, `
 		UPDATE notes
-		SET title = $1, main_reference = $2, content = $3
+		SET title = $1, main_reference = $2, content = $3,
+			folder = coalesce($6::text, folder),
+			tags = coalesce($7::text[], tags)
 		WHERE id = $4 AND (
 			owner_user_id = $5::uuid
 			OR EXISTS (
@@ -297,7 +392,7 @@ func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note) erro
 				WHERE m.note_id = notes.id AND m.user_id = $5::uuid AND m.role = 'editor'
 			)
 		)`,
-		note.Title, note.MainReference, note.Content, note.ID, userID)
+		note.Title, note.MainReference, note.Content, note.ID, userID, folderArg, tagsArg)
 	if err != nil {
 		return err
 	}
@@ -354,6 +449,34 @@ func getNoteVerseIDs(ctx context.Context, db noteExecutor, noteID int64) ([]stri
 		verseIDs = append(verseIDs, verseID)
 	}
 	return verseIDs, rows.Err()
+}
+
+// getVerseIDsForNotes returns the verse ids of many notes in one query, keyed by
+// note id. Notes with no verses are absent from the map.
+func getVerseIDsForNotes(ctx context.Context, db noteExecutor, noteIDs []int64) (map[int64][]string, error) {
+	result := map[int64][]string{}
+	if len(noteIDs) == 0 {
+		return result, nil
+	}
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT note_id, verse_id FROM note_verses
+		WHERE note_id = ANY($1::bigint[])
+		ORDER BY note_id, verse_id ASC`, pqInt64Array(noteIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var noteID int64
+		var verseID string
+		if err := rows.Scan(&noteID, &verseID); err != nil {
+			return nil, err
+		}
+		result[noteID] = append(result[noteID], verseID)
+	}
+	return result, rows.Err()
 }
 
 // replaceNoteVerses resets a note's verse links to exactly verseIDs.

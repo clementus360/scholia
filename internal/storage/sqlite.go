@@ -618,7 +618,27 @@ CREATE TABLE IF NOT EXISTS dictionary_links (
 
 CREATE INDEX IF NOT EXISTS idx_dictionary_links_target ON dictionary_links(target_kind, target_id);
 
--- 19. Build metadata, so a corpus produced by an older schema can be detected
+-- 19. Additional translations. verses holds the BSB text, and every feature
+-- (analysis, cross references, search) is keyed on its verse ids. Other
+-- translations are only alternative text for those same ids, so they live
+-- beside it rather than in it. BSB is registered in translations too, but its
+-- text stays in verses.
+CREATE TABLE IF NOT EXISTS translations (
+    id TEXT PRIMARY KEY,   -- e.g. 'KJV'
+    name TEXT,
+    language TEXT,         -- BCP 47, e.g. 'en', 'fr'
+    license TEXT,
+    sort_order INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS verse_texts (
+    translation TEXT,
+    verse_id TEXT,         -- a verses.id
+    text TEXT,
+    PRIMARY KEY (translation, verse_id)
+);
+
+-- 20. Build metadata, so a corpus produced by an older schema can be detected
 -- rather than silently served with missing indexes.
 CREATE TABLE IF NOT EXISTS corpus_meta (
     key   TEXT PRIMARY KEY,
@@ -647,7 +667,7 @@ CREATE TABLE IF NOT EXISTS corpus_meta (
 // its own. The API compares this against the value recorded in the file and
 // refuses to serve, or rebuilds, on a mismatch. Without that check a deploy
 // that failed to reseed would come up looking healthy and just be slow.
-const CorpusSchemaVersion = 4
+const CorpusSchemaVersion = 5
 
 // ErrCorpusOutdated reports a corpus built by an older schema version.
 var ErrCorpusOutdated = errors.New("corpus was built by an older schema version")

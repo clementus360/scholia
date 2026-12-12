@@ -84,9 +84,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, into any) b
 /* -------------------------------------------------------------------------- */
 
 type sharingState struct {
-	Members []storage.NoteMember `json:"members"`
-	Invites []storage.NoteInvite `json:"invites"`
-	Link    *storage.ShareLink   `json:"link"`
+	Members     []storage.NoteMember     `json:"members"`
+	Invites     []storage.NoteInvite     `json:"invites"`
+	Link        *storage.ShareLink       `json:"link"`
+	Publication *storage.NotePublication `json:"publication"`
 }
 
 func (h *NotesHandler) sharingState(r *http.Request, noteID int64) (*sharingState, error) {
@@ -102,7 +103,11 @@ func (h *NotesHandler) sharingState(r *http.Request, noteID int64) (*sharingStat
 	if err != nil {
 		return nil, err
 	}
-	return &sharingState{Members: members, Invites: invites, Link: link}, nil
+	publication, err := storage.GetPublication(r.Context(), h.stores.Users, noteID)
+	if err != nil {
+		return nil, err
+	}
+	return &sharingState{Members: members, Invites: invites, Link: link, Publication: publication}, nil
 }
 
 func (h *NotesHandler) writeSharingState(w http.ResponseWriter, r *http.Request, noteID int64, status int) {
@@ -314,6 +319,64 @@ func (h *NotesHandler) JoinShareLink(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, "Database error", http.StatusInternalServerError)
 		return
 	}
+	httputil.Success(w, note, http.StatusOK)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Publishing                                                                 */
+/* -------------------------------------------------------------------------- */
+
+// PublishNote gives the note a public, read-only link, or returns the one it
+// already has. Owner only: it exposes the note to anyone, signed in or not.
+func (h *NotesHandler) PublishNote(w http.ResponseWriter, r *http.Request) {
+	principal, noteID, _, ok := h.noteAccess(w, r, storage.RoleOwner)
+	if !ok {
+		return
+	}
+
+	publication, err := storage.PublishNote(r.Context(), h.stores.Users, noteID, principal.UserID)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	httputil.Success(w, publication, http.StatusOK)
+}
+
+func (h *NotesHandler) UnpublishNote(w http.ResponseWriter, r *http.Request) {
+	_, noteID, _, ok := h.noteAccess(w, r, storage.RoleOwner)
+	if !ok {
+		return
+	}
+	if err := storage.UnpublishNote(r.Context(), h.stores.Users, noteID); err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	httputil.Success(w, map[string]any{"published": false}, http.StatusOK)
+}
+
+// GetPublicNote serves a published note to anyone holding its token. It needs
+// no sign-in and returns only what the note's page shows: never the owner's id
+// or email, and nothing about who else can see it.
+func (h *NotesHandler) GetPublicNote(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(chi.URLParam(r, "token"))
+	if token == "" || len(token) > 128 {
+		httputil.Error(w, "Note not found", http.StatusNotFound)
+		return
+	}
+
+	note, err := storage.GetPublishedNote(r.Context(), h.stores.Users, token)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	if note == nil {
+		httputil.Error(w, "Note not found", http.StatusNotFound)
+		return
+	}
+
+	// Short and public: a reader sees an edit within a minute, and a burst of
+	// traffic on a shared link is mostly absorbed by caches in front of us.
+	w.Header().Set("Cache-Control", "public, max-age=60")
 	httputil.Success(w, note, http.StatusOK)
 }
 

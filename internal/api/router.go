@@ -70,8 +70,16 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 		r.Get("/books/{slug}/chapters", navigationHandler.GetBookChapters)
 		r.Get("/timeline", navigationHandler.GetTimeline)
 
+		// Chapter reading and translations
+		r.Get("/chapter/{book}/{chapter}", verseHandler.GetChapter)
+		r.Get("/translations", verseHandler.GetTranslations)
+
 		// Resolver endpoint
 		r.Get("/resolve/{rec_id}", resolveHandler.ResolveRecID)
+
+		// Published notes. Public like the corpus routes: the token in the URL
+		// is the only authorization, and no sign-in is needed.
+		r.Get("/public/notes/{token}", notesHandler.GetPublicNote)
 
 		// Auth endpoints.
 		//
@@ -113,6 +121,10 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 			r.Put("/notes/{note_id}/link", notesHandler.SetShareLink)
 			r.Delete("/notes/{note_id}/link", notesHandler.DeleteShareLink)
 			r.Post("/shared/{token}/join", notesHandler.JoinShareLink)
+
+			// Publishing: a public read-only link. Owner only.
+			r.Put("/notes/{note_id}/publication", notesHandler.PublishNote)
+			r.Delete("/notes/{note_id}/publication", notesHandler.UnpublishNote)
 
 			// Block comments.
 			r.Post("/notes/{note_id}/comments", notesHandler.CreateComment)

@@ -200,3 +200,21 @@ How the pieces fit:
 
 The frontend needs no new configuration: it already has the Supabase URL and
 publishable key.
+
+---
+
+## Folders, tags and publishing
+
+`migrations/0005_organize_and_publish.sql` adds a folder and tags to every note
+and `note_publications`, which backs the public read-only link
+(`GET /api/v1/public/notes/{token}`, no sign-in). Apply it after 0004, and
+before deploying the API version that reads it:
+
+```sh
+psql "$DATABASE_URL" -f migrations/0005_organize_and_publish.sql
+```
+
+Like the other note tables, `note_publications` has RLS on with no policies:
+only the API (connected as the owner) reads it, so tokens cannot be listed
+through Supabase's own API.
+
