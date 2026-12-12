@@ -152,6 +152,14 @@ func (m *Manager) RequireAdmin() func(http.Handler) http.Handler {
 // keep honouring the key until their own entries expire, so the cache TTL is
 // also the worst-case revocation delay across a fleet. Shorten the TTL if that
 // window matters more than the saved lookups.
+// InvalidateProfile drops a user's cached profile, after their name changes.
+func (m *Manager) InvalidateProfile(userID string) {
+	if m == nil || m.profileCache == nil || userID == "" {
+		return
+	}
+	m.profileCache.invalidate(userID)
+}
+
 func (m *Manager) InvalidateAPIKey(tokenHash string) {
 	if m == nil || m.keyCache == nil || tokenHash == "" {
 		return

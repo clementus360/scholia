@@ -218,3 +218,19 @@ Like the other note tables, `note_publications` has RLS on with no policies:
 only the API (connected as the owner) reads it, so tokens cannot be listed
 through Supabase's own API.
 
+
+---
+
+## Names from Google
+
+`migrations/0006_provider_names.sql` makes an account that signs in with Google
+start with its Google name instead of the first half of its email address, and
+fixes existing Google accounts that still have that default (names chosen in
+Settings are kept). Nothing in the API depends on it:
+
+```sh
+psql "$DATABASE_URL" -f migrations/0006_provider_names.sql
+```
+
+Google returns the name and picture only if the Google provider asks for the
+`profile` scope, which Supabase requests by default (`openid email profile`).

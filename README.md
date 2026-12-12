@@ -94,6 +94,20 @@ Send keys as `Authorization: Bearer …` or `X-API-Key: …`. Two deliberate
 restrictions: a key cannot manage keys (those endpoints require a session), and
 a key cannot hold scopes beyond `read` and `write`.
 
+### Profile and account
+
+- `GET /api/v1/auth/profile` — `{ display_name, email, created_at }`. The
+  display name is the one others see on comments, sharing lists and published
+  pages (stored in `profiles`).
+- `PUT /api/v1/auth/profile` — `{ "display_name": "Grace M." }`; trimmed, 1–80
+  characters. Session only.
+- `DELETE /api/v1/auth/account` — `{ "confirm": "<the account's email>" }`
+  (or `"DELETE"` for an account without an email). Session only. Deletes the
+  `auth.users` row; every table that references it cascades, so the user's
+  notes, memberships, API keys and profile go too, and their comments on other
+  people's notes stay with the author cleared. If the API's database role may
+  not delete from `auth.users` the answer is `503` and nothing is deleted.
+
 ## 4. CORS for Local Testing
 
 The backend includes a small CORS layer so browser-based frontend apps can call it from local dev servers.
@@ -271,6 +285,10 @@ This route now returns the lexicon entry plus an `occurrences` array from verse 
 - `PUT /notes/{note_id}` (auth required; owner or editor)
 - `DELETE /notes/{note_id}` (auth required; owner)
 - `POST /notes/move` (auth required) — put notes in a folder; see below
+- `POST /notes/starter` (auth required) — same body as `POST /notes`, but creates
+  the note only if the caller has no notes at all: `{ "created": true, "note": … }`
+  or `{ "created": false, "note": null }`. A per-user lock makes it safe to call
+  twice at once; clients use it for the welcome note of a new account.
 - `GET /notes/{note_id}/sharing` (owner) — members, invites, share link, and public `publication`
 - `PUT /notes/{note_id}/publication` (owner) — publish read-only; returns the existing link if already published
 - `DELETE /notes/{note_id}/publication` (owner) — unpublish; the token stops working at once
@@ -951,7 +969,7 @@ only verifies tokens, using public keys. The publishable key belongs in your
 frontend; the secret key is not used at all.
 
 Full setup — project creation, applying the migrations in order
-(`migrations/0001_init.sql` … `0005_organize_and_publish.sql`), enabling
+(`migrations/0001_init.sql` … `0006_provider_names.sql`), enabling
 asymmetric JWT signing keys, and creating the first admin — is in
 [`docs/supabase-setup.md`](docs/supabase-setup.md).
 
@@ -971,6 +989,18 @@ psql "$DATABASE_URL" -f migrations/0005_organize_and_publish.sql
 
 The API reads `folder`, `tags` and `note_publications` on every note query, so
 deploy this migration **before** the API version that uses it.
+
+### Migration 0006: names from Google
+
+`migrations/0006_provider_names.sql` makes new accounts that sign in with
+Google start with their Google name rather than the first half of their email,
+and gives existing Google accounts that name where their profile still holds
+that default (a name chosen in Settings is kept). The API does not depend on
+it; apply it whenever:
+
+```bash
+psql "$DATABASE_URL" -f migrations/0006_provider_names.sql
+```
 
 ### Corpus schema 5: translations
 

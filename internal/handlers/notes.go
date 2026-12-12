@@ -206,6 +206,59 @@ func (h *NotesHandler) CreateNote(w http.ResponseWriter, r *http.Request) {
 	httputil.Success(w, created, http.StatusCreated)
 }
 
+// CreateStarterNote creates the note a new account opens on (the welcome
+// note), but only while the caller has no notes at all. It answers
+// {"created": false, "note": null} otherwise, so calling it twice, from two
+// tabs or after a retry, never makes a second note.
+func (h *NotesHandler) CreateStarterNote(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || principal.UserID == "" {
+		httputil.Error(w, "Missing or invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	var input noteInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		httputil.Error(w, "Invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	folder, tags, ok := input.organization(w)
+	if !ok {
+		return
+	}
+	verseIDs, ok := h.resolveVerseIDs(w, input.VerseIDs)
+	if !ok {
+		return
+	}
+	note := &storage.Note{
+		OwnerUserID:   principal.UserID,
+		Title:         input.Title,
+		MainReference: input.MainReference,
+		Content:       input.Content,
+		Tags:          tags,
+		VerseIDs:      verseIDs,
+	}
+	if folder != nil {
+		note.Folder = *folder
+	}
+
+	noteID, created, err := storage.CreateStarterNote(r.Context(), h.stores.Users, note)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	if !created {
+		httputil.Success(w, map[string]any{"created": false, "note": nil}, http.StatusOK)
+		return
+	}
+	saved, err := storage.GetNoteByID(r.Context(), h.stores.Users, principal.UserID, noteID)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	httputil.Success(w, map[string]any{"created": true, "note": saved}, http.StatusCreated)
+}
+
 func (h *NotesHandler) UpdateNote(w http.ResponseWriter, r *http.Request) {
 	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok || principal.UserID == "" {

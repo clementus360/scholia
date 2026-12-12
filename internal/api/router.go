@@ -92,9 +92,15 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 		// see AuthHandler.sessionPrincipal.
 		r.Group(func(r chi.Router) {
 			r.Use(authManager.RequireScopes("read"))
+			r.Get("/auth/profile", authHandler.GetProfile)
 			r.Get("/auth/api-keys", authHandler.ListAPIKeys)
 			r.Post("/auth/api-keys", authHandler.CreateAPIKey)
 			r.Delete("/auth/api-keys/{key_id}", authHandler.RevokeAPIKey)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(authManager.RequireScopes("write"))
+			r.Put("/auth/profile", authHandler.UpdateProfile)
+			r.Delete("/auth/account", authHandler.DeleteAccount)
 		})
 
 		// Notes endpoints
@@ -110,6 +116,7 @@ func NewRouter(stores *storage.Stores, authManager *auth.Manager) chi.Router {
 			r.Use(authManager.RequireScopes("write"))
 			r.Post("/notes", notesHandler.CreateNote)
 			r.Post("/notes/move", notesHandler.MoveNotes)
+			r.Post("/notes/starter", notesHandler.CreateStarterNote)
 			r.Put("/notes/{note_id}", notesHandler.UpdateNote)
 			r.Delete("/notes/{note_id}", notesHandler.DeleteNote)
 

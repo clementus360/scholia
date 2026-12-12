@@ -333,6 +333,18 @@ func CreateNote(ctx context.Context, db *sql.DB, note *Note) (int64, error) {
 	}
 	defer tx.Rollback()
 
+	noteID, err := insertNote(ctx, tx, note)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return noteID, nil
+}
+
+// insertNote writes a note and its verse links inside tx.
+func insertNote(ctx context.Context, tx *sql.Tx, note *Note) (int64, error) {
 	// Postgres has no LastInsertId; the generated key comes back via RETURNING.
 	var noteID int64
 	if err := tx.QueryRowContext(ctx, `
@@ -344,11 +356,7 @@ func CreateNote(ctx context.Context, db *sql.DB, note *Note) (int64, error) {
 	).Scan(&noteID); err != nil {
 		return 0, err
 	}
-
 	if err := replaceNoteVerses(ctx, tx, noteID, note.VerseIDs); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return noteID, nil
