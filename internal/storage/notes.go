@@ -410,6 +410,25 @@ func UpdateNote(ctx context.Context, db *sql.DB, userID string, note *Note, fold
 	return tx.Commit()
 }
 
+// MoveNotesToFolder sets the folder of the given notes, leaving everything
+// else about them alone: unlike UpdateNote it never rewrites a note's
+// content, so moving a note that someone is editing live cannot overwrite
+// their work. Folders organize the owner's own list, so only the owner's
+// notes move; ids of other notes are skipped. It returns how many moved.
+func MoveNotesToFolder(ctx context.Context, db *sql.DB, ownerID string, noteIDs []int64, folder string) (int64, error) {
+	if strings.TrimSpace(ownerID) == "" || len(noteIDs) == 0 {
+		return 0, nil
+	}
+	result, err := db.ExecContext(ctx, `
+		UPDATE notes SET folder = $1
+		WHERE id = ANY($2::bigint[]) AND owner_user_id = $3::uuid AND folder IS DISTINCT FROM $1`,
+		folder, pqInt64Array(noteIDs), ownerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 func DeleteNote(ctx context.Context, db *sql.DB, ownerID string, noteID int64) error {
 	if strings.TrimSpace(ownerID) == "" {
 		return sql.ErrNoRows

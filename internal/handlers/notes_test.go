@@ -50,3 +50,31 @@ func TestNormalizeFolder(t *testing.T) {
 		t.Error("expected an error for an 81-character folder")
 	}
 }
+
+func TestMoveInputValidate(t *testing.T) {
+	folder := func(s string) *string { return &s }
+
+	ids, name, problem := moveInput{NoteIDs: []int64{3, 1, 3}, Folder: folder("  Sermons · John ")}.validate()
+	if problem != "" || name != "Sermons · John" || len(ids) != 2 || ids[0] != 3 || ids[1] != 1 {
+		t.Errorf("got %v %q %q", ids, name, problem)
+	}
+	if _, name, problem := (moveInput{NoteIDs: []int64{1}, Folder: folder("")}).validate(); problem != "" || name != "" {
+		t.Errorf("empty folder should mean none: %q %q", name, problem)
+	}
+
+	tooMany := make([]int64, maxMovedNotes+1)
+	for i := range tooMany {
+		tooMany[i] = int64(i + 1)
+	}
+	for name, input := range map[string]moveInput{
+		"no folder":   {NoteIDs: []int64{1}},
+		"no ids":      {Folder: folder("A")},
+		"bad id":      {NoteIDs: []int64{0}, Folder: folder("A")},
+		"too many":    {NoteIDs: tooMany, Folder: folder("A")},
+		"long folder": {NoteIDs: []int64{1}, Folder: folder(strings.Repeat("é", maxFolderLength+1))},
+	} {
+		if _, _, problem := input.validate(); problem == "" {
+			t.Errorf("%s: expected a problem", name)
+		}
+	}
+}

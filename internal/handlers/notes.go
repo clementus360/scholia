@@ -262,6 +262,75 @@ func (h *NotesHandler) UpdateNote(w http.ResponseWriter, r *http.Request) {
 	httputil.Success(w, note, http.StatusOK)
 }
 
+// maxMovedNotes bounds one move request; a folder rename sends every note in
+// the folder at once.
+const maxMovedNotes = 1000
+
+// moveInput is the body of POST /notes/move.
+type moveInput struct {
+	NoteIDs []int64 `json:"note_ids"`
+	Folder  *string `json:"folder"`
+}
+
+// validate returns the de-duplicated ids and the normalized folder ("" for
+// none), or a message for a 400.
+func (input moveInput) validate() ([]int64, string, string) {
+	if input.Folder == nil {
+		return nil, "", "folder is required (\"\" for no folder)"
+	}
+	folder, err := normalizeFolder(*input.Folder)
+	if err != nil {
+		return nil, "", err.Error()
+	}
+	if len(input.NoteIDs) == 0 {
+		return nil, "", "note_ids must not be empty"
+	}
+	if len(input.NoteIDs) > maxMovedNotes {
+		return nil, "", fmt.Sprintf("At most %d notes can be moved at once", maxMovedNotes)
+	}
+	seen := make(map[int64]bool, len(input.NoteIDs))
+	ids := make([]int64, 0, len(input.NoteIDs))
+	for _, id := range input.NoteIDs {
+		if id <= 0 {
+			return nil, "", "note_ids must be positive"
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids, folder, ""
+}
+
+// MoveNotes puts notes into a folder ("" takes them out of any folder). It
+// changes nothing else, so it is safe on notes open elsewhere. Renaming or
+// removing a folder is a move of every note in it.
+func (h *NotesHandler) MoveNotes(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || principal.UserID == "" {
+		httputil.Error(w, "Missing or invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	var input moveInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		httputil.Error(w, "Invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	ids, folder, problem := input.validate()
+	if problem != "" {
+		httputil.Error(w, problem, http.StatusBadRequest)
+		return
+	}
+
+	moved, err := storage.MoveNotesToFolder(r.Context(), h.stores.Users, principal.UserID, ids, folder)
+	if err != nil {
+		httputil.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	httputil.Success(w, map[string]any{"folder": folder, "moved": moved}, http.StatusOK)
+}
+
 func (h *NotesHandler) DeleteNote(w http.ResponseWriter, r *http.Request) {
 	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok || principal.UserID == "" {

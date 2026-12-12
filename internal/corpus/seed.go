@@ -26,6 +26,9 @@ type BSBJson struct {
 			Verses  []struct {
 				Verse int    `json:"verse"`
 				Text  string `json:"text"`
+				// Words, in translation files converted from tagged USFM
+				// (cmd/usfm2json): [text, strong] pairs that join into Text.
+				Words [][2]string `json:"words,omitempty"`
 			} `json:"verses"`
 		} `json:"chapters"`
 	} `json:"books"`
@@ -706,7 +709,6 @@ func buildInto(dbPath, dataDir string) error {
 	}
 
 	seedBible(db, at("BSB.json"))
-	seedTranslations(db, at("translations"))
 	seedLexiconFolder(db, at("lexicons")+string(os.PathSeparator))
 
 	morphFiles := []string{
@@ -718,6 +720,10 @@ func buildInto(dbPath, dataDir string) error {
 	}
 
 	seedAmalgamated(db, at("amalgamated")+string(os.PathSeparator))
+
+	// After the lexicon and verse analysis: they decide which of a
+	// translation's Strong's tags are trustworthy enough to link.
+	seedTranslations(db, at("translations"))
 
 	seedVersification(db, at("versification", "TVTMS - Translators Versification Traditions with Methodology for Standardisation for Eng+Heb+Lat+Grk+Others - STEPBible.org CC BY.txt"))
 

@@ -28,6 +28,18 @@ type Verse struct {
 	Chapter     int    `json:"chapter"`
 	Verse       int    `json:"verse"`
 	Text        string `json:"text"`
+	// Tags link words of a non-BSB translation's text to the original
+	// Greek or Hebrew words of the verse, by Strong's number. BSB verses
+	// never carry them: their words are matched through the verse analysis.
+	Tags []WordTag `json:"tags,omitempty"`
+}
+
+// WordTag marks text[Start:End] (UTF-16 code units) as a rendering of the
+// original word with this Strong's number.
+type WordTag struct {
+	Start   int    `json:"start"`
+	End     int    `json:"end"`
+	Strongs string `json:"strongs"`
 }
 
 // ResolveDBPath returns a stable database path across different working directories.
@@ -635,6 +647,9 @@ CREATE TABLE IF NOT EXISTS verse_texts (
     translation TEXT,
     verse_id TEXT,         -- a verses.id
     text TEXT,
+    -- Words linked to the original: JSON [[start, end, "G3306"], ...], offsets
+    -- in UTF-16 code units into text. NULL when none are trusted enough.
+    tags TEXT,
     PRIMARY KEY (translation, verse_id)
 );
 
@@ -667,7 +682,7 @@ CREATE TABLE IF NOT EXISTS corpus_meta (
 // its own. The API compares this against the value recorded in the file and
 // refuses to serve, or rebuilds, on a mismatch. Without that check a deploy
 // that failed to reseed would come up looking healthy and just be slow.
-const CorpusSchemaVersion = 5
+const CorpusSchemaVersion = 6
 
 // ErrCorpusOutdated reports a corpus built by an older schema version.
 var ErrCorpusOutdated = errors.New("corpus was built by an older schema version")

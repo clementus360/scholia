@@ -214,6 +214,19 @@ spelling verse references do: `JHN`, `john`, `1JN`, `Song of Songs`.
 `404 "Chapter not found"` for an unknown book or a chapter past the end;
 `400 "Invalid chapter"` for a non-numeric or non-positive chapter.
 
+Verses of a non-BSB translation may carry `tags`: words of the text linked to
+the original Greek or Hebrew words of the verse, by Strong's number, so a
+client can offer the same word study it offers on BSB text. `start` and `end`
+are offsets into `text` in UTF-16 code units (JavaScript string indexes);
+`strongs` is in the `verse_analysis` form (`G3306`, `H0430`) and is always one
+of the verse's own original words. Words without a trustworthy tag are simply
+not tagged, so a verse may have few or none.
+
+```json
+{ "id": "JHN.15.5", "translation": "KJV", "text": "I am the vine, ye are the branches: He that abideth in me…",
+  "tags": [ { "start": 5, "end": 13, "strongs": "G0288" }, { "start": 44, "end": 51, "strongs": "G3306" } ] }
+```
+
 ### Discovery
 
 - `GET /search?q=...&type=all|verse|entity&limit=...&offset=...`
@@ -257,6 +270,7 @@ This route now returns the lexicon entry plus an `occurrences` array from verse 
 - `POST /notes` (auth required)
 - `PUT /notes/{note_id}` (auth required; owner or editor)
 - `DELETE /notes/{note_id}` (auth required; owner)
+- `POST /notes/move` (auth required) — put notes in a folder; see below
 - `GET /notes/{note_id}/sharing` (owner) — members, invites, share link, and public `publication`
 - `PUT /notes/{note_id}/publication` (owner) — publish read-only; returns the existing link if already published
 - `DELETE /notes/{note_id}/publication` (owner) — unpublish; the token stops working at once
@@ -330,6 +344,9 @@ type Verse = {
   chapter: number;
   verse: number;
   text: string;
+  // Non-BSB translations only: words linked to the original, by Strong's
+  // number; offsets are UTF-16 indexes into text.
+  tags?: { start: number; end: number; strongs: string }[];
 };
 
 type VerseRange = {
@@ -835,6 +852,19 @@ Same shape as create. `folder` and `tags` may be omitted (or `null`) to leave
 them unchanged; send `""` / `[]` to clear them. The other fields are replaced
 as before. Editors may change folder and tags, like the rest of the note.
 
+### Move notes to a folder
+
+`POST /notes/move` with `{ "note_ids": [42, 43], "folder": "Sermons · John" }`
+sets the folder of those notes (`""` takes them out of any folder) and changes
+nothing else. Unlike `PUT /notes/{note_id}` it never rewrites content, so it is
+safe on a note someone is editing live. Folders organize the owner's list, so
+only the caller's own notes move; other ids are skipped. Renaming a folder or
+removing it is a move of every note in it. At most 1000 ids per request.
+
+```json
+{ "success": true, "data": { "folder": "Sermons · John", "moved": 2 } }
+```
+
 ## 10. Frontend Integration Pattern
 
 Use one HTTP helper to consistently handle auth and envelope parsing.
@@ -949,6 +979,13 @@ The corpus gained `translations` and `verse_texts` tables, built from
 started against an older `data/bible.db` rebuilds it (or refuses to start with
 `SCHOLIA_AUTO_SEED=false`); rebuild by hand with `go run ./cmd/seed`.
 
+### Corpus schema 6: tagged translations
+
+`verse_texts` gained a `tags` column (the `tags` field above), the four
+translation files under `data/translations/` were regenerated from tagged USFM,
+and `corpus_meta.schema_version` is now 6. As with schema 5, an API started
+against an older corpus rebuilds it.
+
 ### Data sources
 
 Bible translations under `data/` (all public domain):
@@ -956,15 +993,36 @@ Bible translations under `data/` (all public domain):
 | Id | Translation | File | Source | License |
 | --- | --- | --- | --- | --- |
 | BSB | Berean Standard Bible | `data/BSB.json` | Pre-existing; same JSON shape as [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases) | Public domain |
-| KJV | King James Version (1769) | `data/translations/KJV.json` | [scrollmapper/bible_databases `formats/json/KJV.json`](https://raw.githubusercontent.com/scrollmapper/bible_databases/master/formats/json/KJV.json) | Public domain text¹ |
-| WEB | World English Bible | `data/translations/WEB.json` | [eBible.org `engwebp_vpl.zip`](https://ebible.org/Scriptures/engwebp_vpl.zip), converted to the scrollmapper JSON shape | Public domain² |
-| ASV | American Standard Version (1901) | `data/translations/ASV.json` | [scrollmapper/bible_databases `formats/json/ASV.json`](https://raw.githubusercontent.com/scrollmapper/bible_databases/master/formats/json/ASV.json) | Public domain |
-| LSG | Louis Segond (1910) | `data/translations/LSG.json` | [eBible.org `fraLSG_vpl.zip`](https://ebible.org/Scriptures/fraLSG_vpl.zip), converted to the scrollmapper JSON shape | Public domain |
+| KJV | King James Version (1769) | `data/translations/KJV.json` | [eBible.org `eng-kjv2006_usfm.zip`](https://ebible.org/Scriptures/eng-kjv2006_usfm.zip) | Public domain text¹ |
+| WEB | World English Bible | `data/translations/WEB.json` | [eBible.org `engwebp_usfm.zip`](https://ebible.org/Scriptures/engwebp_usfm.zip) | Public domain² |
+| ASV | American Standard Version (1901) | `data/translations/ASV.json` | [eBible.org `eng-asv_usfm.zip`](https://ebible.org/Scriptures/eng-asv_usfm.zip) | Public domain |
+| LSG | Louis Segond (1910) | `data/translations/LSG.json` | [eBible.org `fraLSG_usfm.zip`](https://ebible.org/Scriptures/fraLSG_usfm.zip) | Public domain |
 
 ¹ The 1769 KJV text is public domain except in the UK, where the Crown's
-letters patent apply. scrollmapper labels its file GPL because of the CrossWire
-module's Strong's/morphology markup, which is not present in the JSON text.
+letters patent apply.
 ² "World English Bible" is a trademark of eBible.org; the text is unmodified.
+
+The four translation files are generated from those zips, which carry Strong's
+numbers on most words, by `cmd/usfm2json`:
+
+```bash
+# unzip each into its own folder first, e.g. /tmp/usfm/eng-kjv2006/
+go run ./cmd/usfm2json -id KJV -in /tmp/usfm/eng-kjv2006 -out data/translations/KJV.json
+go run ./cmd/usfm2json -id WEB -in /tmp/usfm/engwebp     -out data/translations/WEB.json
+go run ./cmd/usfm2json -id ASV -in /tmp/usfm/eng-asv     -out data/translations/ASV.json
+go run ./cmd/usfm2json -id LSG -in /tmp/usfm/fraLSG      -out data/translations/LSG.json
+```
+
+The files keep every tag; the seeder decides which to serve. Only the KJV's
+tags were checked by hand; the others come from an automatic aligner that is
+often wrong about small words and sometimes systematically wrong about common
+ones (the WEB tags "earth" as "heavens" 149 times). `internal/corpus/tags.go`
+keeps a tag only when its number is one of the verse's own original words, it
+is not on a function word (the, of, in, he; le, de, en, il), and the word is a
+known rendering of the number: a BSB gloss, the lexicon's definition or a
+common KJV pairing in English, or in French a pairing common in both
+directions across the Segond. The result favours precision: about 260,000
+words link in the KJV, 245,000 in the WEB and ASV and 150,000 in the Segond.
 
 The seeder maps every translation onto BSB verse ids and keeps only ids BSB
 has. The Segond numbers verses differently in places (Psalm titles as verse 1,

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 )
 
 // translationSource is one Bible translation the corpus offers. BSB has no
@@ -39,11 +41,19 @@ var translationSources = []translationSource{
 	{"LSG", "Louis Segond (1910)", "fr", "Public domain", "LSG.json", true},
 }
 
+// handTaggedTranslation is the translation whose Strong's tags were checked
+// by hand; its common pairings teach the filter how English renders each
+// number (see tags.go). It is listed, and so seeded, before the English
+// translations whose tags were aligned by machine.
+const handTaggedTranslation = "KJV"
+
 // translationVerse is one verse of a translation, already mapped onto the BSB
-// verse-id vocabulary.
+// verse-id vocabulary. Words, when the source is Strong's-tagged, is the text
+// as tagged segments; joined, they equal Text.
 type translationVerse struct {
 	VerseID string
 	Text    string
+	Words   []wordSeg
 }
 
 var (
@@ -70,6 +80,48 @@ type sourceChapter struct {
 type sourceVerse struct {
 	Verse int
 	Text  string
+	Words []wordSeg
+}
+
+// verseWords returns a verse's tagged words when they join into exactly its
+// cleaned text, and nil otherwise: tags are offsets into the text, so they
+// are only usable when the two agree.
+func verseWords(raw [][2]string, text string) []wordSeg {
+	if len(raw) == 0 {
+		return nil
+	}
+	words := make([]wordSeg, len(raw))
+	var joined strings.Builder
+	for i, pair := range raw {
+		words[i] = wordSeg{Text: pair[0], Strongs: pair[1]}
+		joined.WriteString(pair[0])
+	}
+	if joined.String() != text {
+		return nil
+	}
+	return words
+}
+
+// joinVerses joins several verses into one (a Psalm title numbered as its own
+// verses, read onto verse 1), keeping the tags when every part has them.
+func joinVerses(parts []sourceVerse) (string, []wordSeg) {
+	texts := make([]string, len(parts))
+	var words []wordSeg
+	tagged := true
+	for i, v := range parts {
+		texts[i] = v.Text
+		if v.Words == nil {
+			tagged = false
+		}
+		if i > 0 {
+			words = append(words, wordSeg{Text: " "})
+		}
+		words = append(words, v.Words...)
+	}
+	if !tagged {
+		words = nil
+	}
+	return strings.Join(texts, " "), words
 }
 
 // parseTranslation reads a translation in the scrollmapper/bible_databases
@@ -122,7 +174,7 @@ func parseTranslation(r io.Reader, known map[string]struct{}, realign bool) ([]t
 					dropped++
 					continue
 				}
-				sc.Verses = append(sc.Verses, sourceVerse{Verse: v.Verse, Text: text})
+				sc.Verses = append(sc.Verses, sourceVerse{Verse: v.Verse, Text: text, Words: verseWords(v.Words, text)})
 			}
 			chapters = append(chapters, sc)
 		}
@@ -130,7 +182,7 @@ func parseTranslation(r io.Reader, known map[string]struct{}, realign bool) ([]t
 		if bsbChapters == nil {
 			for _, ch := range chapters {
 				for _, v := range ch.Verses {
-					keep(translationVerse{fmt.Sprintf("%s.%d.%d", code, ch.Chapter, v.Verse), v.Text})
+					keep(translationVerse{fmt.Sprintf("%s.%d.%d", code, ch.Chapter, v.Verse), v.Text, v.Words})
 				}
 			}
 			continue
@@ -216,20 +268,17 @@ func alignBook(code string, chapters []sourceChapter, bsb map[int][]string) ([]t
 			// Same count, or a chapter BSB lacks entirely (whose ids the
 			// caller then drops as unknown).
 			for _, v := range ch.Verses {
-				aligned = append(aligned, translationVerse{fmt.Sprintf("%s.%d.%d", code, ch.Chapter, v.Verse), v.Text})
+				aligned = append(aligned, translationVerse{fmt.Sprintf("%s.%d.%d", code, ch.Chapter, v.Verse), v.Text, v.Words})
 			}
 			i++
 			continue
 		}
 
 		if extra := len(ch.Verses) - len(ids); code == "PSA" && extra >= 1 && extra <= 2 {
-			title := make([]string, 0, extra+1)
-			for _, v := range ch.Verses[:extra+1] {
-				title = append(title, v.Text)
-			}
-			aligned = append(aligned, translationVerse{ids[0], strings.Join(title, " ")})
+			text, words := joinVerses(ch.Verses[:extra+1])
+			aligned = append(aligned, translationVerse{ids[0], text, words})
 			for k, v := range ch.Verses[extra+1:] {
-				aligned = append(aligned, translationVerse{ids[k+1], v.Text})
+				aligned = append(aligned, translationVerse{ids[k+1], v.Text, v.Words})
 			}
 			i++
 			continue
@@ -259,7 +308,7 @@ func alignBook(code string, chapters []sourceChapter, bsb map[int][]string) ([]t
 		k := 0
 		for _, c := range chapters[i : i+run] {
 			for _, v := range c.Verses {
-				aligned = append(aligned, translationVerse{targets[k], v.Text})
+				aligned = append(aligned, translationVerse{targets[k], v.Text, v.Words})
 				k++
 			}
 		}
@@ -269,8 +318,9 @@ func alignBook(code string, chapters []sourceChapter, bsb map[int][]string) ([]t
 }
 
 // seedTranslations registers every translation and loads the text of each
-// non-BSB one from dir. It must run after seedBible, since it keeps only the
-// verse ids the verses table has.
+// non-BSB one from dir, with the Strong's tags worth showing (see tags.go).
+// It must run after seedBible, since it keeps only the verse ids the verses
+// table has, and after the lexicon and verse analysis, which judge the tags.
 //
 // A translation whose file is missing is skipped, not registered: listing a
 // translation that then returns no verses would be worse than not offering it.
@@ -288,6 +338,11 @@ func seedTranslations(db *sql.DB, dir string) {
 		known[id] = struct{}{}
 	}
 	rows.Close()
+
+	words, err := loadCorpusWords(db)
+	if err != nil {
+		log.Fatalf("Failed to read original words for translation tags: %v", err)
+	}
 
 	batch, err := newBatcher(db)
 	if err != nil {
@@ -307,10 +362,22 @@ func seedTranslations(db *sql.DB, dir string) {
 				log.Printf("⚠️ Translation %s not seeded: %v", src.ID, err)
 				continue
 			}
+			if src.ID == handTaggedTranslation {
+				words.learnRenderings(verses)
+			}
+			filter := newTagFilter(words, src.Language, verses)
+			tagged, links := 0, 0
 			for _, v := range verses {
+				var tags any // NULL when the verse has no trusted tags
+				if kept := filter.filterWords(v); kept != nil {
+					encoded, n := encodeTags(kept)
+					tags = encoded
+					tagged++
+					links += n
+				}
 				if _, err := batch.Tx().Exec(
-					`INSERT OR REPLACE INTO verse_texts (translation, verse_id, text) VALUES (?, ?, ?)`,
-					src.ID, v.VerseID, v.Text,
+					`INSERT OR REPLACE INTO verse_texts (translation, verse_id, text, tags) VALUES (?, ?, ?, ?)`,
+					src.ID, v.VerseID, v.Text, tags,
 				); err != nil {
 					log.Fatalf("Failed to insert %s %s: %v", src.ID, v.VerseID, err)
 				}
@@ -318,7 +385,8 @@ func seedTranslations(db *sql.DB, dir string) {
 					log.Fatalf("Failed to commit translation batch: %v", err)
 				}
 			}
-			fmt.Printf("✅ Translation %s seeded: %d verses, %d dropped (no matching BSB verse).\n", src.ID, len(verses), dropped)
+			fmt.Printf("✅ Translation %s seeded: %d verses, %d dropped (no matching BSB verse); %d words linked to the original in %d verses.\n",
+				src.ID, len(verses), dropped, links, tagged)
 		}
 
 		if _, err := batch.Tx().Exec(
@@ -332,4 +400,39 @@ func seedTranslations(db *sql.DB, dir string) {
 	if err := batch.Done(); err != nil {
 		log.Fatalf("Failed to finish translations: %v", err)
 	}
+}
+
+// encodeTags turns kept segments into the stored form: a JSON list of
+// [start, end, strongs], offsets in UTF-16 code units, which is how browsers
+// index strings. It returns the JSON and the number of tags.
+func encodeTags(words []wordSeg) (string, int) {
+	type tag [3]any
+	tags := make([]tag, 0, len(words))
+	offset := 0
+	for _, w := range words {
+		n := len(utf16.Encode([]rune(w.Text)))
+		if w.Strongs != "" {
+			start, end := offset, offset+n
+			// Leave surrounding spaces and punctuation outside the link.
+			text := []rune(w.Text)
+			for len(text) > 0 && !isWordRune(text[0]) {
+				start += len(utf16.Encode(text[:1]))
+				text = text[1:]
+			}
+			for len(text) > 0 && !isWordRune(text[len(text)-1]) {
+				end -= len(utf16.Encode(text[len(text)-1:]))
+				text = text[:len(text)-1]
+			}
+			if end > start {
+				tags = append(tags, tag{start, end, w.Strongs})
+			}
+		}
+		offset += n
+	}
+	encoded, _ := json.Marshal(tags)
+	return string(encoded), len(tags)
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }

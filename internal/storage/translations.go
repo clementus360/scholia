@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -89,20 +90,25 @@ func ApplyTranslation(db *sql.DB, translation string, verses []Verse) ([]Verse, 
 	}
 
 	rows, err := db.Query(`
-		SELECT verse_id, text FROM verse_texts
+		SELECT verse_id, text, tags FROM verse_texts
 		WHERE translation = ? AND verse_id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	texts := make(map[string]string, len(verses))
+	type stored struct {
+		text string
+		tags []WordTag
+	}
+	texts := make(map[string]stored, len(verses))
 	for rows.Next() {
 		var id, text string
-		if err := rows.Scan(&id, &text); err != nil {
+		var tags sql.NullString
+		if err := rows.Scan(&id, &text, &tags); err != nil {
 			return nil, err
 		}
-		texts[id] = text
+		texts[id] = stored{text: text, tags: decodeWordTags(tags.String)}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -110,11 +116,12 @@ func ApplyTranslation(db *sql.DB, translation string, verses []Verse) ([]Verse, 
 
 	result := make([]Verse, 0, len(verses))
 	for _, v := range verses {
-		text, ok := texts[v.ID]
+		found, ok := texts[v.ID]
 		if !ok {
 			continue
 		}
-		v.Text = text
+		v.Text = found.text
+		v.Tags = found.tags
 		v.Translation = translation
 		result = append(result, v)
 	}
@@ -174,4 +181,28 @@ func GetChapter(db *sql.DB, book string, chapter int) (*ChapterResult, error) {
 		Verses:       verses,
 		ChapterCount: int(chapterCount.Int64),
 	}, nil
+}
+
+// decodeWordTags reads the stored [[start, end, "G3306"], ...] form. Anything
+// malformed yields no tags rather than an error: the text is still worth
+// serving without its links.
+func decodeWordTags(raw string) []WordTag {
+	if raw == "" {
+		return nil
+	}
+	var rows [][3]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return nil
+	}
+	tags := make([]WordTag, 0, len(rows))
+	for _, row := range rows {
+		var tag WordTag
+		if json.Unmarshal(row[0], &tag.Start) != nil ||
+			json.Unmarshal(row[1], &tag.End) != nil ||
+			json.Unmarshal(row[2], &tag.Strongs) != nil {
+			return nil
+		}
+		tags = append(tags, tag)
+	}
+	return tags
 }

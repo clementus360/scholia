@@ -25,7 +25,7 @@ func translationFixture(t *testing.T) string {
 		{`INSERT INTO verses VALUES (?, 'BSB', 'John', 3, ?, ?)`, []any{"JHN.3.16", 16, "For God so loved the world"}},
 		{`INSERT INTO verses VALUES (?, 'BSB', 'John', 3, ?, ?)`, []any{"JHN.3.17", 17, "For God did not send His Son"}},
 		{`INSERT INTO verses VALUES (?, 'BSB', 'John', 4, ?, ?)`, []any{"JHN.4.1", 1, "Now Jesus learned"}},
-		{`INSERT INTO verse_texts VALUES ('KJV', ?, ?)`, []any{"JHN.3.16", "For God so loved the world, that he gave"}},
+		{`INSERT INTO verse_texts VALUES ('KJV', ?, ?, ?)`, []any{"JHN.3.16", "For God so loved the world, that he gave", `[[4,7,"G2316"],[11,16,"G0025"]]`}},
 		{`INSERT INTO translations VALUES ('KJV', 'King James Version', 'en', 'Public domain', 1)`, nil},
 		{`INSERT INTO translations VALUES ('BSB', 'Berean Standard Bible', 'en', 'Public domain', 0)`, nil},
 	} {
@@ -95,9 +95,24 @@ func TestTranslationsAndChapters(t *testing.T) {
 		kjv[0].Text != "For God so loved the world, that he gave" || kjv[0].Book != "John" {
 		t.Errorf("KJV verses = %+v (the missing 3:17 should be left out)", kjv)
 	}
+	if want := []WordTag{{4, 7, "G2316"}, {11, 16, "G0025"}}; len(kjv) == 1 &&
+		(len(kjv[0].Tags) != 2 || kjv[0].Tags[0] != want[0] || kjv[0].Tags[1] != want[1]) {
+		t.Errorf("KJV tags = %+v, want %+v", kjv[0].Tags, want)
+	}
 	// The input must not be modified.
 	if chapter.Verses[0].Translation != "BSB" {
 		t.Error("ApplyTranslation modified its input")
+	}
+}
+
+func TestDecodeWordTags(t *testing.T) {
+	if got := decodeWordTags(`[[0,3,"H0430"]]`); len(got) != 1 || got[0] != (WordTag{0, 3, "H0430"}) {
+		t.Errorf("got %+v", got)
+	}
+	for _, raw := range []string{"", "{", `[[0,"x","H1"]]`, `[["a"]]`} {
+		if got := decodeWordTags(raw); got != nil {
+			t.Errorf("decodeWordTags(%q) = %+v, want nil", raw, got)
+		}
 	}
 }
 
