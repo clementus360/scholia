@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/clementus360/scholia/internal/storage"
 )
@@ -743,6 +745,8 @@ func buildInto(dbPath, dataDir string) error {
 	SeedGeometry(db, at("geography"))
 
 	SeedCrossReferences(db, at("crossreference", "cross_references.txt"))
+
+	countDictionaryTermVerses(db)
 
 	// Fold the WAL back in and leave a single self-contained file. The API
 	// opens this database read-only, possibly from an immutable image layer,
@@ -1682,22 +1686,24 @@ func SeedTheographicData(db *sql.DB, baseDir string) {
 			dictionaryText = d[0].(string)
 		}
 
-		// Prefer explicit lifespan fields; use min/max as fallback only.
-		bYear, ok := getYear(f, "birthYear")
-		if !ok {
-			bYear, _ = getYear(f, "minYear")
+		// Explicit dates only. The source's minYear/maxYear are the first and
+		// last years a person appears in its timeline: for God that is 4004 BC
+		// to AD 96, for Elijah 910 BC to AD 60. Shown as a lifespan they are
+		// simply wrong, so they are not stored at all.
+		var bYear, dYear any
+		if year, ok := getYear(f, "birthYear"); ok {
+			bYear = year
 		}
-
-		dYear, ok := getYear(f, "deathYear")
-		if !ok {
-			dYear, _ = getYear(f, "maxYear")
+		if year, ok := getYear(f, "deathYear"); ok {
+			dYear = year
 		}
+		verseCount, _ := getYear(f, "verseCount")
 
 		// EXECUTE INSERT
 		tx.Exec(`INSERT OR REPLACE INTO people
             (id, name, lookup_name, gender, birth_year, death_year, dictionary_text, slug,
-             also_called, birth_place_id, death_place_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             also_called, birth_place_id, death_place_id, summary, verse_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id,
 			getString(f, "name"),
 			getString(f, "personLookup"),
@@ -1709,6 +1715,8 @@ func SeedTheographicData(db *sql.DB, baseDir string) {
 			getString(f, "alsoCalled"),
 			canonicalLocationID(tx, getFirstID(f, "birthPlace")),
 			canonicalLocationID(tx, getFirstID(f, "deathPlace")),
+			personSummary(getString(f, "name"), getString(f, "Disambiguation (temp)")),
+			verseCount,
 		)
 
 		// FIX 3: Link People to Verses (Crucial for lookups)
@@ -1994,4 +2002,117 @@ func SeedCrossReferences(db *sql.DB, filePath string) {
 		log.Fatalf("Failed to finish cross-references: %v", err)
 	}
 	fmt.Printf("✅ Cross-references seeded: %d links.\n", inserted)
+}
+
+// personSummary turns the source's disambiguation note into one line that
+// says who someone is: "Nahor (father of Abram)" becomes "Father of Abram".
+// About half the notes are clean; the rest are pasted verse lists or "a name
+// borne by five persons", and give nothing.
+func personSummary(name, note string) string {
+	text := strings.Join(strings.Fields(note), " ")
+	if text == "" {
+		return ""
+	}
+	if name != "" && strings.HasPrefix(strings.ToLower(text), strings.ToLower(name)) {
+		text = strings.TrimSpace(text[len(name):])
+	}
+	text = strings.TrimLeft(text, "-–—:, ")
+	if strings.HasPrefix(text, "(") {
+		if end := strings.LastIndex(text, ")"); end > 0 {
+			// Anything after the parenthesis is commentary on the name, not
+			// the person: "Paseah (territory of …) Paseah is the name of two…"
+			text = text[1:end]
+		}
+	}
+	text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "."))
+	// A parenthesis left unbalanced by the cut above: "a Gadite ( 2 Samuel 23:36 )".
+	if open := strings.Index(text, "("); open >= 0 && !strings.Contains(text[open:], ")") {
+		text = strings.TrimSpace(text[:open])
+	}
+	text = strings.ReplaceAll(text, "( ", "(")
+	text = strings.ReplaceAll(text, " )", ")")
+
+	lower := strings.ToLower(text)
+	firstWord := strings.ToLower(strings.Trim(strings.SplitN(lower, " ", 2)[0], ",.;:"))
+	switch {
+	case len(text) < 6 || len(text) > 90,
+		!strings.Contains(text, " "),
+		// "Son of Ammihud" filed under Ammihud: the note is about someone else.
+		name != "" && strings.HasSuffix(lower, " "+strings.ToLower(name)),
+		firstWord == "your" || firstWord == "his" || firstWord == "her" || firstWord == "hence" ||
+			firstWord == "the" && strings.HasPrefix(lower, "the hebrew bible"),
+		strings.Contains(lower, "in context"),
+		strings.Contains(lower, "name borne by"),
+		strings.Contains(lower, "name of two"),
+		strings.Contains(lower, "name of several"),
+		strings.Contains(lower, "full chapter"):
+		return ""
+	}
+	// "Of David's Mighty Men" reads as a fragment on its own.
+	if firstWord == "of" {
+		text = "One " + text
+	}
+	first, size := utf8.DecodeRuneInString(text)
+	return string(unicode.ToUpper(first)) + text[size:]
+}
+
+// countDictionaryTermVerses records, for each single-word dictionary headword,
+// how many verses of the base text use it. The API reads this to leave out
+// articles on words so common they describe no particular verse.
+func countDictionaryTermVerses(db *sql.DB) {
+	rows, err := db.Query(`SELECT DISTINCT term_key FROM dictionary_entries WHERE term_key NOT LIKE '% %'`)
+	if err != nil {
+		log.Printf("Skip dictionary term counts: %v", err)
+		return
+	}
+	wanted := map[string]int{}
+	for rows.Next() {
+		var key string
+		if rows.Scan(&key) == nil && key != "" {
+			wanted[key] = 0
+		}
+	}
+	rows.Close()
+
+	verses, err := db.Query(`SELECT text FROM verses`)
+	if err != nil {
+		log.Printf("Skip dictionary term counts: %v", err)
+		return
+	}
+	for verses.Next() {
+		var text string
+		if verses.Scan(&text) != nil {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, word := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+			return !unicode.IsLetter(r) && r != '\''
+		}) {
+			if _, ok := wanted[word]; ok && !seen[word] {
+				seen[word] = true
+				wanted[word]++
+			}
+		}
+	}
+	verses.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		log.Printf("Skip dictionary term counts: %v", err)
+		return
+	}
+	stmt, err := tx.Prepare(`UPDATE dictionary_entries SET verse_count = ? WHERE term_key = ?`)
+	if err != nil {
+		tx.Rollback()
+		return
+	}
+	for key, count := range wanted {
+		stmt.Exec(count, key)
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		log.Printf("Dictionary term counts: %v", err)
+		return
+	}
+	fmt.Printf("✅ Dictionary term frequencies counted for %d headwords\n", len(wanted))
 }

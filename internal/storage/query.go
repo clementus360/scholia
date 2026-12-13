@@ -4,6 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -98,12 +102,15 @@ type PersonRelation struct {
 }
 
 type Person struct {
-	ID             string           `json:"id"`
-	Name           string           `json:"name"`
-	LookupName     string           `json:"lookup_name"`
-	Gender         string           `json:"gender"`
-	BirthYear      int              `json:"birth_year"`
-	DeathYear      int              `json:"death_year"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	LookupName string `json:"lookup_name"`
+	Gender     string `json:"gender"`
+	// Explicit dates only; nil when the source has none (most people).
+	BirthYear      *int             `json:"birth_year,omitempty"`
+	DeathYear      *int             `json:"death_year,omitempty"`
+	Summary        string           `json:"summary,omitempty"`
+	VerseCount     int              `json:"verse_count"`
 	DictionaryText string           `json:"dictionary_text"`
 	Slug           string           `json:"slug"`
 	AlsoCalled     string           `json:"also_called,omitempty"`
@@ -130,15 +137,17 @@ type EventPlace struct {
 }
 
 type Event struct {
-	ID        string       `json:"id"`
-	Title     string       `json:"title"`
-	StartDate string       `json:"start_date"`
-	Duration  string       `json:"duration"`
-	SortKey   float64      `json:"sort_key"`
-	Notes     string       `json:"notes,omitempty"`
-	PartOf    *EventRef    `json:"part_of,omitempty"`
-	Follows   *EventRef    `json:"follows,omitempty"`
-	Locations []EventPlace `json:"locations,omitempty"`
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	StartDate string    `json:"start_date"`
+	Duration  string    `json:"duration"`
+	SortKey   float64   `json:"sort_key"`
+	Notes     string    `json:"notes,omitempty"`
+	PartOf    *EventRef `json:"part_of,omitempty"`
+	Follows   *EventRef `json:"follows,omitempty"`
+	// The event that comes next in the source's sequence, the inverse of Follows.
+	FollowedBy *EventRef    `json:"followed_by,omitempty"`
+	Locations  []EventPlace `json:"locations,omitempty"`
 }
 
 // Era is one band of the traditional chronology a verse falls into.
@@ -167,8 +176,9 @@ type VerseSetting struct {
 	YearNum *int         `json:"year_num,omitempty"`
 	Era     *Era         `json:"era,omitempty"`
 	Book    *BookSetting `json:"book,omitempty"`
-	// "verse" when the era comes from this verse's own year, "book" when the
-	// verse is undated and the era was inferred from the rest of its book.
+	// "verse" when the year comes from this verse, "event" when the verse is
+	// undated and the year is that of the event it belongs to, "book" when
+	// neither exists and the era was inferred from the rest of its book.
 	EraSource string `json:"era_source,omitempty"`
 }
 
@@ -214,7 +224,11 @@ type WorldContext struct {
 	// True when the passage's year can be compared with these dates directly.
 	// False for the Old Testament, where the corpus uses a traditional
 	// chronology and these dates use the conventional one.
-	YearAligned bool            `json:"year_aligned"`
+	YearAligned bool `json:"year_aligned"`
+	// Set when the era is long and the passage dated: rulers and events are
+	// then only those within this many years of the passage. See
+	// worldWindowYears.
+	WindowYears int             `json:"window_years,omitempty"`
 	Rulers      []WorldRuler    `json:"rulers"`
 	Events      []WorldEvent    `json:"events"`
 	Backgrounds []EraBackground `json:"backgrounds"`
@@ -785,13 +799,17 @@ func GetPeopleByVerseID(db *sql.DB, verseID string) ([]Person, error) {
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
 	query := fmt.Sprintf(`
 		SELECT p.id, p.name, p.lookup_name, p.gender, p.birth_year, p.death_year, p.dictionary_text, p.slug,
-		       COALESCE(p.also_called, ''), COALESCE(bp.name, ''), COALESCE(dp.name, '')
+		       COALESCE(p.also_called, ''), COALESCE(bp.name, ''), COALESCE(dp.name, ''),
+		       COALESCE(p.summary, ''), COALESCE(p.verse_count, 0)
 		FROM people p
 		INNER JOIN person_verses pv ON pv.person_id = p.id
 		LEFT JOIN locations bp ON bp.id = p.birth_place_id
 		LEFT JOIN locations dp ON dp.id = p.death_place_id
 		WHERE pv.verse_id IN (%s)
-		ORDER BY p.name ASC`, placeholders)
+		GROUP BY p.id
+		-- The specific people first. God is named in 8,587 verses, and a card
+		-- for him says least about any one of them.
+		ORDER BY COALESCE(p.verse_count, 0) > 3000, p.name ASC`, placeholders)
 
 	args := make([]any, 0, len(keys))
 	for _, key := range keys {
@@ -808,7 +826,7 @@ func GetPeopleByVerseID(db *sql.DB, verseID string) ([]Person, error) {
 	for rows.Next() {
 		var person Person
 		if err := rows.Scan(&person.ID, &person.Name, &person.LookupName, &person.Gender, &person.BirthYear, &person.DeathYear, &person.DictionaryText, &person.Slug,
-			&person.AlsoCalled, &person.BirthPlace, &person.DeathPlace); err != nil {
+			&person.AlsoCalled, &person.BirthPlace, &person.DeathPlace, &person.Summary, &person.VerseCount); err != nil {
 			return nil, err
 		}
 		people = append(people, person)
@@ -869,13 +887,14 @@ func GetPersonByID(db *sql.DB, personID string) (*Person, error) {
 	person := &Person{}
 	err := db.QueryRow(`
 		SELECT p.id, p.name, p.lookup_name, p.gender, p.birth_year, p.death_year, p.dictionary_text, p.slug,
-		       COALESCE(p.also_called, ''), COALESCE(bp.name, ''), COALESCE(dp.name, '')
+		       COALESCE(p.also_called, ''), COALESCE(bp.name, ''), COALESCE(dp.name, ''),
+		       COALESCE(p.summary, ''), COALESCE(p.verse_count, 0)
 		FROM people p
 		LEFT JOIN locations bp ON bp.id = p.birth_place_id
 		LEFT JOIN locations dp ON dp.id = p.death_place_id
 		WHERE p.id = ?`, personID).Scan(
 		&person.ID, &person.Name, &person.LookupName, &person.Gender, &person.BirthYear, &person.DeathYear, &person.DictionaryText, &person.Slug,
-		&person.AlsoCalled, &person.BirthPlace, &person.DeathPlace)
+		&person.AlsoCalled, &person.BirthPlace, &person.DeathPlace, &person.Summary, &person.VerseCount)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -902,6 +921,15 @@ func GetGroupByID(db *sql.DB, groupID string) (*Group, error) {
 	return group, nil
 }
 
+// groupSignalMaxVerses leaves out people too widely named to say anything
+// about which group a verse is about: God (8,587 verses) is listed in the
+// genealogy of Jesus, and so belonged to every verse that mentions him.
+const groupSignalMaxVerses = 3000
+
+// GetGroupsByVerseID returns the groups a verse is about: those with at least
+// two members named in it. One member is not enough. Abraham alone in Genesis
+// 12 is not a reading of the genealogy of Jesus, nor Moses at the Red Sea a
+// reading about the tribe of Levi.
 func GetGroupsByVerseID(db *sql.DB, verseID string) ([]Group, error) {
 	keys, err := getVerseLookupKeys(db, verseID)
 	if err != nil {
@@ -910,12 +938,15 @@ func GetGroupsByVerseID(db *sql.DB, verseID string) ([]Group, error) {
 
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
 	query := fmt.Sprintf(`
-		SELECT DISTINCT g.id, g.name
+		SELECT g.id, g.name
 		FROM groups g
 		INNER JOIN group_memberships gm ON gm.group_id = g.id
 		INNER JOIN person_verses pv ON pv.person_id = gm.person_id
-		WHERE pv.verse_id IN (%s)
-		ORDER BY g.name ASC`, placeholders)
+		INNER JOIN people p ON p.id = gm.person_id
+		WHERE pv.verse_id IN (%s) AND COALESCE(p.verse_count, 0) <= %d
+		GROUP BY g.id
+		HAVING COUNT(DISTINCT gm.person_id) >= 2
+		ORDER BY g.name ASC`, placeholders, groupSignalMaxVerses)
 
 	args := make([]any, 0, len(keys))
 	for _, key := range keys {
@@ -965,9 +996,13 @@ func GetEventsByVerseID(db *sql.DB, verseID string) ([]Event, error) {
 	query := fmt.Sprintf(`
 		SELECT e.id, e.title, e.start_date, e.duration, e.sort_key, COALESCE(e.notes, ''),
 		       COALESCE(parent.id, ''), COALESCE(parent.title, ''),
-		       COALESCE(prev.id, ''), COALESCE(prev.title, '')
+		       COALESCE(prev.id, ''), COALESCE(prev.title, ''),
+		       COALESCE(next.id, ''), COALESCE(next.title, '')
 		FROM events e
 		INNER JOIN event_verses ev ON ev.event_id = e.id
+		LEFT JOIN events next ON next.id = (
+			SELECT n.id FROM events n WHERE n.predecessor_event_id = e.id
+			ORDER BY n.sort_key ASC LIMIT 1)
 		LEFT JOIN events parent ON parent.id = e.parent_event_id
 		LEFT JOIN events prev ON prev.id = e.predecessor_event_id
 		WHERE ev.verse_id IN (%s)
@@ -987,10 +1022,13 @@ func GetEventsByVerseID(db *sql.DB, verseID string) ([]Event, error) {
 	events := make([]Event, 0)
 	for rows.Next() {
 		var event Event
-		var parentID, parentTitle, prevID, prevTitle string
+		var parentID, parentTitle, prevID, prevTitle, nextID, nextTitle string
 		if err := rows.Scan(&event.ID, &event.Title, &event.StartDate, &event.Duration, &event.SortKey, &event.Notes,
-			&parentID, &parentTitle, &prevID, &prevTitle); err != nil {
+			&parentID, &parentTitle, &prevID, &prevTitle, &nextID, &nextTitle); err != nil {
 			return nil, err
+		}
+		if nextTitle != "" {
+			event.FollowedBy = &EventRef{ID: nextID, Title: nextTitle}
 		}
 
 		if parentTitle != "" {
@@ -1098,6 +1136,28 @@ func GetVerseSetting(db *sql.DB, verseID string) (*VerseSetting, error) {
 		}
 	}
 
+	// An undated verse inside a dated event takes the event's year: the
+	// nativity (Luke 2:1) has no year of its own but sits in "Birth of Jesus",
+	// 3 BC. Without this it fell back to Luke's era as a whole, and the panel
+	// listed Nero and the fall of Jerusalem beside the manger.
+	if setting.YearNum == nil && len(keys) > 0 {
+		year, err := eventYearForVerse(db, keys)
+		if err != nil {
+			return nil, err
+		}
+		if year != nil {
+			era, err := eraForYear(db, *year)
+			if err != nil {
+				return nil, err
+			}
+			if era != nil {
+				setting.YearNum = year
+				setting.Era = era
+				setting.EraSource = "event"
+			}
+		}
+	}
+
 	book, err := getBookSettingForVerse(db, verseID)
 	if err != nil {
 		return nil, err
@@ -1122,6 +1182,117 @@ func GetVerseSetting(db *sql.DB, verseID string) (*VerseSetting, error) {
 		return nil, nil
 	}
 	return setting, nil
+}
+
+// eraForYear returns the era a year falls in.
+func eraForYear(db *sql.DB, year int) (*Era, error) {
+	era := &Era{}
+	err := db.QueryRow(`
+		SELECT id, name, start_year, end_year, COALESCE(summary, '')
+		FROM eras
+		WHERE ? >= start_year AND ? < end_year
+		ORDER BY sort_order ASC LIMIT 1`, year, year).Scan(
+		&era.ID, &era.Name, &era.StartYear, &era.EndYear, &era.Summary)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return era, nil
+}
+
+// eventYearForVerse returns the start year of the most specific event the
+// verse belongs to: the one that lasts least. A verse in both "Second
+// Missionary Journey" (3 years) and "Paul preaches in Athens" (a day) is
+// dated by the second.
+func eventYearForVerse(db *sql.DB, keys []string) (*int, error) {
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+	args := make([]any, 0, len(keys))
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := db.Query(fmt.Sprintf(`
+		SELECT DISTINCT e.start_date, COALESCE(e.duration, '')
+		FROM events e JOIN event_verses ev ON ev.event_id = e.id
+		WHERE ev.verse_id IN (%s)`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var (
+		best     *int
+		bestDays = math.MaxFloat64
+	)
+	for rows.Next() {
+		var start, duration string
+		if err := rows.Scan(&start, &duration); err != nil {
+			return nil, err
+		}
+		year, ok := eventStartYear(start)
+		if !ok {
+			continue
+		}
+		days := durationDays(duration)
+		// The start of a 40-year wandering or a 72-year prophetic career says
+		// little about when one verse in it happened.
+		if days > maxDatingEventDays {
+			continue
+		}
+		if best == nil || days < bestDays {
+			value := year
+			best, bestDays = &value, days
+		}
+	}
+	return best, rows.Err()
+}
+
+// maxDatingEventDays bounds the events eventYearForVerse will date a verse by.
+const maxDatingEventDays = 10 * 365
+
+// eventStartYear reads the year from an event date: "-1920", "0048-02-01".
+func eventStartYear(date string) (int, bool) {
+	date = strings.TrimSpace(date)
+	if date == "" {
+		return 0, false
+	}
+	sign := 1
+	if strings.HasPrefix(date, "-") {
+		sign, date = -1, date[1:]
+	}
+	if cut := strings.IndexByte(date, '-'); cut > 0 {
+		date = date[:cut]
+	}
+	year, err := strconv.Atoi(date)
+	if err != nil || year == 0 {
+		return 0, false
+	}
+	return sign * year, true
+}
+
+// durationDays converts the source's durations ("1D", "4M", "40Y") to days,
+// for comparison only. Unknown values sort last.
+func durationDays(duration string) float64 {
+	duration = strings.TrimSpace(strings.ToUpper(duration))
+	if len(duration) < 2 {
+		return math.MaxFloat64 / 2
+	}
+	amount, err := strconv.ParseFloat(duration[:len(duration)-1], 64)
+	if err != nil {
+		return math.MaxFloat64 / 2
+	}
+	switch duration[len(duration)-1] {
+	case 'D':
+		return amount
+	case 'W':
+		return amount * 7
+	case 'M':
+		return amount * 30
+	case 'Y':
+		return amount * 365
+	}
+	return math.MaxFloat64 / 2
 }
 
 // inferEraFromBook picks the era most of a book's dated verses fall into. Used
@@ -1240,6 +1411,9 @@ func GetWorldContext(db *sql.DB, verseID string) (*WorldContext, error) {
 		Events:      []WorldEvent{},
 		Backgrounds: []EraBackground{},
 	}
+	if setting.YearNum != nil && era.EndYear-era.StartYear > longEraYears {
+		world.WindowYears = worldWindowYears
+	}
 
 	rows, err := db.Query(`
 		SELECT id, kind, name, COALESCE(title, ''), COALESCE(region, ''),
@@ -1262,6 +1436,9 @@ func GetWorldContext(db *sql.DB, verseID string) (*WorldContext, error) {
 
 		start := nullableInt(startYear)
 		end := nullableInt(endYear)
+		if world.WindowYears > 0 && !withinWindow(start, end, *setting.YearNum, world.WindowYears) {
+			continue
+		}
 
 		switch kind {
 		case "event":
@@ -1310,6 +1487,30 @@ func GetWorldContext(db *sql.DB, verseID string) (*WorldContext, error) {
 	return world, nil
 }
 
+// longEraYears and worldWindowYears narrow the world beside a dated passage
+// in a long era. "Return and second temple" spans 533 years: Daniel 5 (539
+// BC) listed Pompey and Julius Caesar. Within 150 years keeps Cyrus to
+// Xerxes. The window is wide on purpose: before the New Testament the
+// corpus's traditional dates and these conventional ones can differ by
+// decades.
+const (
+	longEraYears     = 250
+	worldWindowYears = 150
+)
+
+// withinWindow reports whether a reign or event (end may be nil) comes within
+// window years of year.
+func withinWindow(start, end *int, year, window int) bool {
+	if start == nil {
+		return true
+	}
+	last := *start
+	if end != nil {
+		last = *end
+	}
+	return *start <= year+window && last >= year-window
+}
+
 func nullableInt(value sql.NullInt64) *int {
 	if !value.Valid {
 		return nil
@@ -1335,13 +1536,53 @@ var articleStopWords = map[string]struct{}{
 	"have": {}, "will": {}, "were": {}, "your": {}, "which": {}, "what": {},
 }
 
+// everydayWords are headwords Easton writes an article for but that, in a
+// verse, are nearly always used in their plain sense: "your father's
+// household", "stretched out his hand". Their articles are about the word in
+// general and read as filler beside any one verse. Frequency alone cannot
+// catch them: "night" is rarer than "temple", and only the second earns its
+// article.
+var everydayWords = map[string]struct{}{
+	"hand": {}, "hands": {}, "head": {}, "face": {}, "mouth": {}, "foot": {},
+	"feet": {}, "body": {}, "flesh": {}, "bone": {}, "bones": {}, "hair": {},
+	"father": {}, "fathers": {}, "mother": {}, "brother": {}, "brethren": {},
+	"sister": {}, "daughter": {}, "wife": {}, "husband": {}, "child": {},
+	"children": {}, "kindred": {}, "household": {}, "family": {},
+	"east": {}, "west": {}, "north": {}, "south": {}, "morning": {},
+	"evening": {}, "night": {}, "month": {}, "year": {}, "hour": {}, "time": {},
+	"house": {}, "field": {}, "door": {}, "name": {}, "voice": {}, "word": {},
+	"words": {}, "people": {}, "nation": {}, "city": {}, "country": {},
+	"earth": {}, "water": {}, "waters": {}, "stone": {}, "tree": {},
+}
+
+// commonTermVerses is the number of verses beyond which a single word is too
+// common for its article to say anything about one of them: "Lord" (6,674
+// verses), "king" (1,914), "son" (1,770).
+const commonTermVerses = 1000
+
+// seeAlsoPattern finds Easton's cross-reference stubs: "Exalted father. (see
+// ABRAHAM.)", "See ELIAS."
+var seeAlsoPattern = regexp.MustCompile(`(?i)\(?\bsee\s+([a-z][a-z' -]{1,40}?)\.?\)?\s*$`)
+
+type dictionaryCandidate struct {
+	id, term, key, source, kind string
+	body                        []string
+	verseCount                  int
+	linksVerseEntity            bool
+}
+
 // GetDictionaryArticlesByVerseID returns public-domain dictionary articles for
-// the terms a verse actually uses — the Passover, leaven and firstborn kind of
+// the terms a verse actually uses: the Passover, leaven and firstborn kind of
 // article, which no other part of the corpus carries.
 //
-// Articles about the verse's own people and places are deliberately excluded:
-// those are already attached to the person and location records, and repeating
-// them here would send the same several kilobytes of Easton twice.
+// Easton stores each article as numbered paragraphs; they are rejoined here.
+// Left out:
+//   - articles about the verse's own people (and places linked to it): those
+//     already sit on the person and location cards;
+//   - everyday and very common words (everydayWords, commonTermVerses);
+//   - a shorter term inside a longer one that matched ("east" in "east wind").
+//
+// A stub that only says "see ABRAHAM" is replaced by the article it points to.
 func GetDictionaryArticlesByVerseID(db *sql.DB, verseID string, limit int) ([]DictionaryArticle, error) {
 	if limit <= 0 {
 		limit = 12
@@ -1365,37 +1606,133 @@ func GetDictionaryArticlesByVerseID(db *sql.DB, verseID string, limit int) ([]Di
 		keys = []string{verseID}
 	}
 
-	termPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",")
-	keyPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+	excluded, err := verseEntityNames(db, keys)
+	if err != nil {
+		return nil, err
+	}
+
+	found, err := loadDictionaryCandidates(db, candidates, keys)
+	if err != nil {
+		return nil, err
+	}
 
 	// Longer headwords first: "unleavened bread" is a better hit than "bread",
 	// and the limit should spend itself on the specific ones.
+	order := make([]string, 0, len(found))
+	for key := range found {
+		order = append(order, key)
+	}
+	sort.Slice(order, func(a, b int) bool {
+		if len(order[a]) != len(order[b]) {
+			return len(order[a]) > len(order[b])
+		}
+		return order[a] < order[b]
+	})
+
+	articles := make([]DictionaryArticle, 0, limit)
+	taken := map[string]bool{}
+	var used []string
+	for _, key := range order {
+		if len(articles) >= limit {
+			break
+		}
+		candidate := found[key]
+		if !keepDictionaryTerm(candidate, excluded, used) {
+			continue
+		}
+
+		body := strings.Join(candidate.body, "\n\n")
+		term := candidate.term
+		if target := stubTarget(body); target != "" {
+			resolved, err := loadDictionaryCandidates(db, []string{target}, keys)
+			if err != nil {
+				return nil, err
+			}
+			next, ok := resolved[target]
+			if !ok || !keepDictionaryTerm(next, excluded, nil) || stubTarget(strings.Join(next.body, "\n\n")) != "" {
+				continue
+			}
+			body = strings.Join(next.body, "\n\n")
+			term = next.term
+			key = next.key
+		}
+		if taken[key] {
+			continue
+		}
+		taken[key] = true
+		used = append(used, candidate.key)
+
+		articles = append(articles, DictionaryArticle{
+			ID: candidate.id, Term: term, Body: body, Source: candidate.source, Kind: candidate.kind,
+		})
+	}
+	return articles, nil
+}
+
+// keepDictionaryTerm applies the exclusions described on
+// GetDictionaryArticlesByVerseID. used holds the longer terms already kept.
+func keepDictionaryTerm(candidate *dictionaryCandidate, excluded map[string]bool, used []string) bool {
+	if candidate == nil || candidate.linksVerseEntity || excluded[candidate.key] {
+		return false
+	}
+	if _, everyday := everydayWords[candidate.key]; everyday {
+		return false
+	}
+	if !strings.Contains(candidate.key, " ") && candidate.verseCount > commonTermVerses {
+		return false
+	}
+	for _, longer := range used {
+		if strings.Contains(" "+longer+" ", " "+candidate.key+" ") {
+			return false
+		}
+	}
+	return true
+}
+
+// stubTarget returns the headword a cross-reference stub points at, or "".
+// Only short bodies count: a real article may well end in "see also X".
+func stubTarget(body string) string {
+	if len(body) > 90 || strings.Contains(strings.ToLower(body), "see also") {
+		return ""
+	}
+	match := seeAlsoPattern.FindStringSubmatch(body)
+	if match == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(match[1]))
+}
+
+// loadDictionaryCandidates fetches every paragraph of the given headwords and
+// notes which of them describe a person or place this verse names.
+func loadDictionaryCandidates(db *sql.DB, terms, verseKeys []string) (map[string]*dictionaryCandidate, error) {
+	termPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(terms)), ",")
+	keyPlaceholders := strings.TrimSuffix(strings.Repeat("?,", len(verseKeys)), ",")
 	query := fmt.Sprintf(`
-		SELECT de.id, de.term, de.body, COALESCE(de.source, ''), COALESCE(de.match_type, '')
-		FROM dictionary_entries de
-		WHERE de.term_key IN (%s)
-		  AND NOT EXISTS (
+		SELECT de.id, de.term, de.term_key, de.body, COALESCE(de.source, ''),
+		       COALESCE(de.match_type, ''), COALESCE(de.verse_count, 0),
+		       EXISTS (
 			SELECT 1 FROM dictionary_links dl
 			WHERE dl.entry_id = de.id
 			  AND ((dl.target_kind = 'person' AND dl.target_id IN (
-					SELECT person_id FROM person_verses WHERE verse_id IN (%s)))
+					SELECT person_id FROM person_verses WHERE verse_id IN (%[2]s)))
 			    OR (dl.target_kind = 'place' AND dl.target_id IN (
-					SELECT location_id FROM verse_locations WHERE verse_id IN (%s))))
-		  )
-		GROUP BY de.term_key
-		ORDER BY length(de.term) DESC, de.term ASC
-		LIMIT ?`, termPlaceholders, keyPlaceholders, keyPlaceholders)
+					SELECT location_id FROM verse_locations WHERE verse_id IN (%[2]s))))
+		       )
+		FROM dictionary_entries de
+		WHERE de.term_key IN (%[1]s)
+		ORDER BY de.term_key, COALESCE(de.item_num, 0), de.id`, termPlaceholders, keyPlaceholders)
 
-	args := make([]any, 0, len(candidates)+len(keys)*2+1)
-	for _, term := range candidates {
-		args = append(args, term)
-	}
+	// In the order the placeholders appear: the two verse-key lists inside
+	// EXISTS, then the terms.
+	args := make([]any, 0, len(terms)+len(verseKeys)*2)
 	for range 2 {
-		for _, key := range keys {
+		for _, key := range verseKeys {
 			args = append(args, key)
 		}
 	}
-	args = append(args, limit)
+	for _, term := range terms {
+		args = append(args, term)
+	}
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -1403,18 +1740,59 @@ func GetDictionaryArticlesByVerseID(db *sql.DB, verseID string, limit int) ([]Di
 	}
 	defer rows.Close()
 
-	articles := make([]DictionaryArticle, 0)
+	found := map[string]*dictionaryCandidate{}
 	for rows.Next() {
-		var article DictionaryArticle
-		if err := rows.Scan(&article.ID, &article.Term, &article.Body, &article.Source, &article.Kind); err != nil {
+		var (
+			id, term, key, body, source, kind string
+			verseCount                        int
+			links                             bool
+		)
+		if err := rows.Scan(&id, &term, &key, &body, &source, &kind, &verseCount, &links); err != nil {
 			return nil, err
 		}
-		articles = append(articles, article)
+		candidate, ok := found[key]
+		if !ok {
+			candidate = &dictionaryCandidate{id: id, term: term, key: key, source: source, kind: kind, verseCount: verseCount}
+			found[key] = candidate
+		}
+		if body = strings.TrimSpace(body); body != "" {
+			candidate.body = append(candidate.body, body)
+		}
+		candidate.linksVerseEntity = candidate.linksVerseEntity || links
 	}
-	if err := rows.Err(); err != nil {
+	return found, rows.Err()
+}
+
+// verseEntityNames returns the lower-cased names, and other names, of the
+// people a verse mentions. Their articles belong on their own cards.
+func verseEntityNames(db *sql.DB, verseKeys []string) (map[string]bool, error) {
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(verseKeys)), ",")
+	args := make([]any, 0, len(verseKeys))
+	for _, key := range verseKeys {
+		args = append(args, key)
+	}
+	rows, err := db.Query(fmt.Sprintf(`
+		SELECT COALESCE(p.name, ''), COALESCE(p.also_called, '')
+		FROM people p JOIN person_verses pv ON pv.person_id = p.id
+		WHERE pv.verse_id IN (%s)`, placeholders), args...)
+	if err != nil {
 		return nil, err
 	}
-	return articles, nil
+	defer rows.Close()
+
+	names := map[string]bool{}
+	for rows.Next() {
+		var name, also string
+		if err := rows.Scan(&name, &also); err != nil {
+			return nil, err
+		}
+		for _, value := range append([]string{name}, strings.Split(also, ",")...) {
+			if value = strings.ToLower(strings.TrimSpace(value)); value != "" {
+				names[value] = true
+			}
+		}
+	}
+	return names, rows.Err()
 }
 
 // articleCandidateTerms reduces a verse to the lowercased one-, two- and
@@ -1566,4 +1944,98 @@ func getVerseLookupKeys(db *sql.DB, verseID string) ([]string, error) {
 		keys = append(keys, verseID)
 	}
 	return keys, nil
+}
+
+// NearbyLocation is a place named elsewhere in a verse's chapter, with the
+// verse that names it closest to the one being read.
+type NearbyLocation struct {
+	Location
+	NamedIn string `json:"named_in"`
+}
+
+// maxNearbyLocations bounds GetChapterLocations.
+const maxNearbyLocations = 6
+
+// GetChapterLocations returns the places named in the rest of a verse's
+// chapter, nearest first, leaving out the ones the verse itself names.
+//
+// Many verses name no place but plainly happen somewhere: "Moses stretched
+// out his hand over the sea" (Exodus 14:21) is at Pi-hahiroth, named in 14:2;
+// Elijah's challenge (1 Kings 18:21) is on Mount Carmel, named in 18:19-20.
+// The caller labels these as from the chapter, not the verse.
+func GetChapterLocations(db *sql.DB, verse *Verse, exclude []Location) ([]NearbyLocation, error) {
+	if verse == nil {
+		return nil, nil
+	}
+	parts := strings.Split(verse.ID, ".")
+	if len(parts) != 3 {
+		return nil, nil
+	}
+	prefix := parts[0] + "." + parts[1] + "."
+
+	rows, err := db.Query(`
+		SELECT location_id, verse_id FROM verse_locations
+		WHERE verse_id LIKE ? || '%'`, prefix)
+	if err != nil {
+		return nil, err
+	}
+	type hit struct {
+		id, verseID string
+		distance    int
+	}
+	closest := map[string]hit{}
+	for rows.Next() {
+		var locationID, verseID string
+		if err := rows.Scan(&locationID, &verseID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		number, err := strconv.Atoi(strings.TrimPrefix(verseID, prefix))
+		if err != nil || number == verse.Verse {
+			continue
+		}
+		distance := absInt(number - verse.Verse)
+		if current, ok := closest[locationID]; !ok || distance < current.distance {
+			closest[locationID] = hit{id: locationID, verseID: verseID, distance: distance}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	hits := make([]hit, 0, len(closest))
+	for _, h := range closest {
+		hits = append(hits, h)
+	}
+	sort.Slice(hits, func(a, b int) bool {
+		if hits[a].distance != hits[b].distance {
+			return hits[a].distance < hits[b].distance
+		}
+		return hits[a].id < hits[b].id
+	})
+
+	skip := map[string]bool{}
+	for _, location := range exclude {
+		skip[location.ID] = true
+		skip[strings.ToLower(location.Name)] = true
+	}
+
+	nearby := make([]NearbyLocation, 0, maxNearbyLocations)
+	for _, h := range hits {
+		if len(nearby) >= maxNearbyLocations {
+			break
+		}
+		location, err := GetLocationByID(db, h.id)
+		if err != nil {
+			return nil, err
+		}
+		if location == nil || skip[location.ID] || skip[strings.ToLower(location.Name)] {
+			continue
+		}
+		skip[location.ID] = true
+		skip[strings.ToLower(location.Name)] = true
+		nearby = append(nearby, NearbyLocation{Location: *location, NamedIn: h.verseID})
+	}
+	return nearby, nil
 }

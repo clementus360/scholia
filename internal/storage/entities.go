@@ -81,9 +81,13 @@ var entitySources = []struct {
 	},
 	{
 		Kind: "group", NameTable: "groups", NameCol: "name", IDCol: "id",
-		LinkQuery: `SELECT DISTINCT gm.group_id FROM group_memberships gm
+		// The same rule as GetGroupsByVerseID: two members named, God aside.
+		LinkQuery: `SELECT gm.group_id FROM group_memberships gm
 		            JOIN person_verses pv ON pv.person_id = gm.person_id
-		            WHERE pv.verse_id IN (%s)`,
+		            JOIN people p ON p.id = gm.person_id
+		            WHERE pv.verse_id IN (%s) AND COALESCE(p.verse_count, 0) <= 3000
+		            GROUP BY gm.group_id
+		            HAVING COUNT(DISTINCT gm.person_id) >= 2`,
 	},
 }
 

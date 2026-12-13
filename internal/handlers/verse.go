@@ -146,20 +146,23 @@ func (h *VerseHandler) GetTranslations(w http.ResponseWriter, r *http.Request) {
 }
 
 type VerseContextResponse struct {
-	Verse           *storage.Verse               `json:"verse"`
-	Analysis        []storage.VerseAnalysisToken `json:"analysis"`
-	Lexicon         []storage.LexiconEntry       `json:"lexicon"`
-	Locations       []storage.Location           `json:"locations"`
-	People          []storage.Person             `json:"people"`
-	Groups          []storage.Group              `json:"groups"`
-	Events          []storage.Event              `json:"events"`
-	Setting         *storage.VerseSetting        `json:"setting,omitempty"`
-	World           *storage.WorldContext        `json:"world,omitempty"`
-	Articles        []storage.DictionaryArticle  `json:"articles"`
-	External        []storage.ExternalArticle    `json:"external"`
-	Suggestions     []storage.EntitySuggestion   `json:"suggestions"`
-	CrossReferences []string                     `json:"cross_references"`
-	Notes           []storage.Note               `json:"notes"`
+	Verse     *storage.Verse               `json:"verse"`
+	Analysis  []storage.VerseAnalysisToken `json:"analysis"`
+	Lexicon   []storage.LexiconEntry       `json:"lexicon"`
+	Locations []storage.Location           `json:"locations"`
+	// Places named elsewhere in the chapter, for the map; see
+	// storage.GetChapterLocations.
+	ChapterLocations []storage.NearbyLocation    `json:"chapter_locations"`
+	People           []storage.Person            `json:"people"`
+	Groups           []storage.Group             `json:"groups"`
+	Events           []storage.Event             `json:"events"`
+	Setting          *storage.VerseSetting       `json:"setting,omitempty"`
+	World            *storage.WorldContext       `json:"world,omitempty"`
+	Articles         []storage.DictionaryArticle `json:"articles"`
+	External         []storage.ExternalArticle   `json:"external"`
+	Suggestions      []storage.EntitySuggestion  `json:"suggestions"`
+	CrossReferences  []string                    `json:"cross_references"`
+	Notes            []storage.Note              `json:"notes"`
 }
 
 type VerseRangeContextResponse struct {
@@ -247,6 +250,12 @@ func (h *VerseHandler) GetVerseContext(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		chapterLocations, err := storage.GetChapterLocations(h.bible, verse, locations)
+		if err != nil {
+			httputil.Error(w, fmt.Sprintf("Database error (chapter locations): %v", err), http.StatusInternalServerError)
+			return
+		}
+
 		people, err := storage.GetPeopleByVerseID(h.bible, osisID)
 		if err != nil {
 			httputil.Error(w, fmt.Sprintf("Database error (people): %v", err), http.StatusInternalServerError)
@@ -320,20 +329,21 @@ func (h *VerseHandler) GetVerseContext(w http.ResponseWriter, r *http.Request) {
 		}
 
 		response := VerseContextResponse{
-			Verse:           verse,
-			Analysis:        analysis,
-			Lexicon:         lexicon,
-			Locations:       locations,
-			People:          people,
-			Groups:          groups,
-			Events:          events,
-			Setting:         setting,
-			World:           world,
-			Articles:        articles,
-			External:        external,
-			Suggestions:     suggestions,
-			CrossReferences: crossReferences,
-			Notes:           notes,
+			Verse:            verse,
+			Analysis:         analysis,
+			Lexicon:          lexicon,
+			Locations:        locations,
+			ChapterLocations: chapterLocations,
+			People:           people,
+			Groups:           groups,
+			Events:           events,
+			Setting:          setting,
+			World:            world,
+			Articles:         articles,
+			External:         external,
+			Suggestions:      suggestions,
+			CrossReferences:  crossReferences,
+			Notes:            notes,
 		}
 
 		httputil.Success(w, response, http.StatusOK, map[string]any{

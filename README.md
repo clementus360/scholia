@@ -467,8 +467,12 @@ type Person = {
   name: string;
   lookup_name: string;
   gender: string;
-  birth_year: number;
-  death_year: number;
+  // Explicit dates only (75 and 64 people); absent otherwise. The source's
+  // first- and last-mention years are not a lifespan and are not served.
+  birth_year?: number;
+  death_year?: number;
+  summary?: string;       // one line identifying the person, when the source has a clean one
+  verse_count: number;    // verses that name them
   dictionary_text: string;
   slug: string;
   also_called?: string;   // comma separated alternate names
@@ -494,6 +498,7 @@ type Event = {
   notes?: string;
   part_of?: { id: string; title: string };   // the larger episode
   follows?: { id: string; title: string };   // the event before it
+  followed_by?: { id: string; title: string }; // the event after it
   locations?: { id: string; name: string }[];
 };
 
@@ -516,9 +521,11 @@ type VerseSetting = {
     place_written?: string;
     writers?: string[];
   };
-  // "verse" when the verse carries its own date, "book" when it does not and
-  // the era was inferred from the rest of its book.
-  era_source?: "verse" | "book";
+  // "verse" when the verse carries its own date; "event" when it does not and
+  // year_num is the start of the shortest event (10 years at most) it belongs
+  // to, so Luke 2:1 is dated by "Birth of Jesus"; "book" when neither exists
+  // and only the era is known, inferred from the rest of its book.
+  era_source?: "verse" | "event" | "book";
 };
 
 // The world outside the passage: who ruled the surrounding powers during its
@@ -532,6 +539,9 @@ type WorldContext = {
   era_id: string;
   era_name: string;
   year_aligned: boolean;
+  // Set when the era spans more than 250 years and the passage is dated: the
+  // rulers and events are then those within this many years (150) of it.
+  window_years?: number;
   rulers: {
     id: string;
     name: string;
@@ -1015,6 +1025,28 @@ started against an older `data/bible.db` rebuilds it (or refuses to start with
 translation files under `data/translations/` were regenerated from tagged USFM,
 and `corpus_meta.schema_version` is now 6. As with schema 5, an API started
 against an older corpus rebuilds it.
+
+### Corpus schema 7: people, articles and places
+
+`corpus_meta.schema_version` is now 7; as before, an API started against an
+older corpus rebuilds it. What changed in the verse context:
+
+- `people[].birth_year`/`death_year` are explicit dates only, and `summary` and
+  `verse_count` are new. People are ordered with the widely named (God) last.
+- `articles` rejoins Easton's paragraphs into whole articles, follows "see X"
+  stubs to their target, and leaves out everyday words ("hand", "father"),
+  words in more than 1,000 verses ("Lord", "king"), terms inside a longer match
+  ("east" in "east wind") and articles about the verse's own people.
+- `groups` and group suggestions need two members named in the verse, not
+  counting God, so "Genealogy of Jesus" no longer follows every mention of
+  Abraham.
+- `setting` dates an undated verse by its event (`era_source: "event"`), and
+  `world` narrows long eras (`window_years`).
+- `events[].followed_by` is new.
+- `chapter_locations` (new): up to six places named elsewhere in the verse's
+  chapter, nearest first, each with `named_in`, the verse naming it. Exodus
+  14:21 names no place; the crossing is at Pi-hahiroth, named in 14:2.
+- `GET /person/{id}/verses` now lists verses in canonical order.
 
 ### Data sources
 

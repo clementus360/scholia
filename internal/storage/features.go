@@ -282,7 +282,15 @@ func Suggest(db *sql.DB, q string, limit, offset int) ([]Suggestion, error) {
 }
 
 func GetPersonVerses(db *sql.DB, personID string, limit, offset int) ([]Verse, error) {
-	rows, err := db.Query("SELECT verse_id FROM person_verses WHERE person_id = ? ORDER BY verse_id ASC LIMIT ? OFFSET ?", personID, limit, offset)
+	// In canonical order: verse_id_map was filled Genesis to Revelation, so its
+	// rowid is the Bible's own order. person_verses holds record ids, whose
+	// own order is meaningless.
+	rows, err := db.Query(`
+		SELECT pv.verse_id FROM person_verses pv
+		LEFT JOIN verse_id_map m ON m.rec_id = pv.verse_id
+		WHERE pv.person_id = ?
+		ORDER BY COALESCE(m.rowid, 1000000000), pv.verse_id
+		LIMIT ? OFFSET ?`, personID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -608,22 +616,21 @@ func ResolveRecID(db *sql.DB, recID string) (*ResolveResult, error) {
 	return nil, nil
 }
 
+// resolveVerseRefs loads the verses refs point at, in the order given, each
+// once.
 func resolveVerseRefs(db *sql.DB, refs []string) ([]Verse, error) {
-	verseMap := map[string]Verse{}
+	seen := map[string]bool{}
+	verses := make([]Verse, 0, len(refs))
 	for _, ref := range refs {
 		verse, err := getVerseByAnyID(db, ref)
 		if err != nil {
 			return nil, err
 		}
-		if verse == nil {
+		if verse == nil || seen[verse.ID] {
 			continue
 		}
-		verseMap[verse.ID] = *verse
-	}
-
-	verses := make([]Verse, 0, len(verseMap))
-	for _, verse := range verseMap {
-		verses = append(verses, verse)
+		seen[verse.ID] = true
+		verses = append(verses, *verse)
 	}
 	return verses, nil
 }

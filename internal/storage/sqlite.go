@@ -361,7 +361,12 @@ CREATE TABLE IF NOT EXISTS people (
     slug TEXT,
     also_called TEXT,     -- comma-separated alternate names, as the source stores them
     birth_place_id TEXT,  -- locations.id
-    death_place_id TEXT   -- locations.id
+    death_place_id TEXT,  -- locations.id
+    -- birth_year and death_year are the source's explicit dates only (75 and
+    -- 64 people). The source's minYear/maxYear are the first and last years a
+    -- person is mentioned in its timeline, not a lifespan, and are not stored.
+    summary TEXT,         -- one line identifying the person, when the source has a clean one
+    verse_count INTEGER   -- verses the person is named in
 );
 
 CREATE INDEX IF NOT EXISTS idx_people_lookup_name ON people(lookup_name);
@@ -613,7 +618,11 @@ CREATE TABLE IF NOT EXISTS dictionary_entries (
     body TEXT,
     match_type TEXT, -- person | place | multi | unmatched
     item_num INTEGER,
-    source TEXT
+    source TEXT,
+    -- The verses whose text uses the headword, for single-word terms. A word
+    -- like "hand" or "king" appears in hundreds of verses and its article says
+    -- nothing about any one of them.
+    verse_count INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_dictionary_entries_term ON dictionary_entries(term);
@@ -682,7 +691,7 @@ CREATE TABLE IF NOT EXISTS corpus_meta (
 // its own. The API compares this against the value recorded in the file and
 // refuses to serve, or rebuilds, on a mismatch. Without that check a deploy
 // that failed to reseed would come up looking healthy and just be slow.
-const CorpusSchemaVersion = 6
+const CorpusSchemaVersion = 7
 
 // ErrCorpusOutdated reports a corpus built by an older schema version.
 var ErrCorpusOutdated = errors.New("corpus was built by an older schema version")
