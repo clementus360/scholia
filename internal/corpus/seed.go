@@ -822,7 +822,7 @@ func seedLexicon(db *sql.DB, path string) {
 	// G0001H=ah! the interjection). REPLACE let the LAST sense win — and let the
 	// later-globbed TFLSJ file clobber every TBESG entry. IGNORE keeps the first
 	// (base) sense and only fills genuinely-missing keys from later files.
-	stmt, _ := tx.Prepare(`INSERT OR IGNORE INTO lexicon (strongs_id, word, transliteration, definition) VALUES (?, ?, ?, ?)`)
+	stmt, _ := tx.Prepare(`INSERT OR IGNORE INTO lexicon (strongs_id, word, transliteration, definition, gloss) VALUES (?, ?, ?, ?, ?)`)
 	scanner := bufio.NewScanner(file)
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 1024*1024)
@@ -839,7 +839,8 @@ func seedLexicon(db *sql.DB, path string) {
 			continue
 		}
 		sID := normalizeStrongs(parts[0])
-		stmt.Exec(sID, parts[3], parts[4], SanitizeLexicon(parts[7]))
+		// Column 7 (index 6) is the brief gloss; column 8 is the full article.
+		stmt.Exec(sID, parts[3], parts[4], SanitizeLexicon(parts[7]), strings.TrimSpace(parts[6]))
 	}
 	tx.Commit()
 	fmt.Printf("✅ Lexicon seeded: %s\n", filepath.Base(path))

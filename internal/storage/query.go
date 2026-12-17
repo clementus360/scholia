@@ -55,6 +55,8 @@ type LexiconEntry struct {
 	Word            string `json:"word"`
 	Transliteration string `json:"transliteration"`
 	Definition      string `json:"definition"`
+	// Gloss is the brief translator gloss: the meaning in a few words.
+	Gloss string `json:"gloss"`
 }
 
 type MorphologyEntry struct {
@@ -412,6 +414,7 @@ func GetVerseAnalysisByVerseID(db *sql.DB, verseID string) ([]VerseAnalysisToken
 			COALESCE(l.word, ''),
 			COALESCE(l.transliteration, ''),
 			COALESCE(l.definition, ''),
+			COALESCE(l.gloss, ''),
 			COALESCE(m.code, ''),
 			COALESCE(m.short_def, ''),
 			COALESCE(m.long_exp, '')
@@ -428,7 +431,7 @@ func GetVerseAnalysisByVerseID(db *sql.DB, verseID string) ([]VerseAnalysisToken
 	tokens := make([]VerseAnalysisToken, 0)
 	for rows.Next() {
 		var token VerseAnalysisToken
-		var lexiconID, lexiconWord, lexiconTransliteration, lexiconDefinition string
+		var lexiconID, lexiconWord, lexiconTransliteration, lexiconDefinition, lexiconGloss string
 		var morphCode, morphShort, morphLong string
 		if err := rows.Scan(
 			&token.WordOrder,
@@ -441,6 +444,7 @@ func GetVerseAnalysisByVerseID(db *sql.DB, verseID string) ([]VerseAnalysisToken
 			&lexiconWord,
 			&lexiconTransliteration,
 			&lexiconDefinition,
+			&lexiconGloss,
 			&morphCode,
 			&morphShort,
 			&morphLong,
@@ -454,6 +458,7 @@ func GetVerseAnalysisByVerseID(db *sql.DB, verseID string) ([]VerseAnalysisToken
 				Word:            lexiconWord,
 				Transliteration: lexiconTransliteration,
 				Definition:      lexiconDefinition,
+				Gloss:           lexiconGloss,
 			}
 		}
 		if morphCode != "" {
@@ -558,9 +563,9 @@ func verseAnalysisCandidates(raw string) []string {
 func GetLexiconByID(db *sql.DB, strongsID string) (*LexiconEntry, error) {
 	entry := &LexiconEntry{}
 	err := db.QueryRow(
-		"SELECT strongs_id, word, transliteration, definition FROM lexicon WHERE strongs_id = ?",
+		"SELECT strongs_id, word, transliteration, definition, COALESCE(gloss, '') FROM lexicon WHERE strongs_id = ?",
 		strongsID,
-	).Scan(&entry.StrongsID, &entry.Word, &entry.Transliteration, &entry.Definition)
+	).Scan(&entry.StrongsID, &entry.Word, &entry.Transliteration, &entry.Definition, &entry.Gloss)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

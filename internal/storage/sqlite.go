@@ -236,7 +236,12 @@ func CreateBibleTables(db *sql.DB) error {
         strongs_id TEXT PRIMARY KEY,
         word TEXT,
         transliteration TEXT,
-        definition TEXT
+        definition TEXT,
+        -- STEPBible's brief translator gloss ("we", "and I", "to praise/bless").
+        -- The full definition is a lexicon article; this is the word's meaning
+        -- in a few words, and the only reliable one for pronouns and particles,
+        -- whose articles are mostly notes on usage.
+        gloss TEXT
     );
 
     -- 4. Morphology (Grammar Explanations)
@@ -691,7 +696,7 @@ CREATE TABLE IF NOT EXISTS corpus_meta (
 // its own. The API compares this against the value recorded in the file and
 // refuses to serve, or rebuilds, on a mismatch. Without that check a deploy
 // that failed to reseed would come up looking healthy and just be slow.
-const CorpusSchemaVersion = 7
+const CorpusSchemaVersion = 8
 
 // ErrCorpusOutdated reports a corpus built by an older schema version.
 var ErrCorpusOutdated = errors.New("corpus was built by an older schema version")
